@@ -1,0 +1,262 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Playpin demo</title>
+<link rel="icon" href="../media/favicon.svg" type="image/svg+xml">
+<style>
+  body { margin: 0; background: #111116; color: #ecebf2; font: 16px/1.55 system-ui, -apple-system, 'Segoe UI', sans-serif; }
+  main { max-width: 680px; margin: 0 auto; padding: 28px 16px 120px; }
+  h1 { margin: 0; line-height: 0; }
+  h1 img { height: 44px; }
+  .tagline { margin: 10px 0 18px; color: #b9b3c2; }
+  #game { display: block; width: 100%; aspect-ratio: 4 / 3; image-rendering: pixelated; border-radius: 10px; touch-action: none; }
+  .how { margin: 0 0 16px; color: #b9b3c2; }
+  h2 { margin: 84px 0 8px; font-size: 18px; }
+  pre { margin: 0; padding: 14px 16px; overflow-x: auto; background: #1b1b22; border-radius: 10px; font: 13px/1.6 ui-monospace, monospace; color: #d8d4e2; }
+  a { color: #f08ad8; }
+  footer { margin-top: 32px; color: #8d8794; font-size: 14px; }
+</style>
+</head>
+<body>
+<main>
+  <h1><img src="../media/logo-dark.svg" alt="playpin"></h1>
+  <p class="tagline">Pin bugs right where they live.</p>
+
+  <p class="how">This meadow has four bugs. Walk around with the arrow keys, or tap where you want to go. Then press the round button, tap a bug and say what's wrong. Your pins stay put when the camera moves.</p>
+
+  <canvas id="game" width="320" height="240" aria-label="A small meadow game"></canvas>
+
+  <h2>Add it to your game</h2>
+<pre>&lt;script src="playpin.js"&gt;&lt;/script&gt;
+&lt;script&gt;
+  Playpin.init({
+    canvas: document.querySelector('canvas'),
+    getCamera: () =&gt; camera,   // { x, y } of the view
+    getScene: () =&gt; 'meadow'
+  });
+&lt;/script&gt;</pre>
+
+  <footer>Free and open source under the MIT License · <a href="https://github.com/BeaBits/playpin">GitHub</a></footer>
+</main>
+
+<script>
+(function () {
+  'use strict';
+  const W = 560, H = 420;                     // the world, in game pixels
+  const canvas = document.getElementById('game');
+  const g = canvas.getContext('2d');
+  window.camera = { x: 0, y: 0 };
+
+  // Seeded random numbers, so the meadow looks the same on every visit.
+  let seed = 11;
+  const rnd = () => (seed = (seed * 16807) % 2147483647) / 2147483647;
+
+  const C = {
+    grass: '#7ccc52', grassDark: '#5fb143', grassLight: '#a6e374', shade: '#58a83f', edge: '#3f8f35',
+    path: '#dbb67c', pathEdge: '#b88f58', pathLight: '#ecd09c',
+    water: '#4aa6e6', waterDeep: '#3b90d6', waterLight: '#a6defa', rim: '#2c6fae',
+    line: '#24502a', leaf: '#3d8f36', leafMid: '#56ae45', leafLight: '#86d260',
+    trunk: '#8b5a34', trunkDark: '#5e3a20', trunkLine: '#3a2414',
+    bloomLine: '#9c4277', bloom: '#e584b9', bloomMid: '#f6a8d0', bloomLight: '#ffd8ec',
+    rockLine: '#3d3d4c', rock: '#8c8ca3', rockMid: '#b3b3c6', rockLight: '#dedeea'
+  };
+
+  function layer() {
+    const c = document.createElement('canvas');
+    c.width = W; c.height = H;
+    return [c, c.getContext('2d')];
+  }
+  const [ground, gr] = layer();               // everything the player walks on
+  const [tops, tp] = layer();                 // tree tops, drawn over the player
+
+  const px = (c, x, y, col, w = 1, h = 1) => { c.fillStyle = col; c.fillRect(Math.round(x), Math.round(y), w, h); };
+  function disk(c, cx, cy, rx, ry, col) {
+    for (let y = -ry; y <= ry; y++) {
+      const half = Math.round(rx * Math.sqrt(1 - (y * y) / (ry * ry + 0.01)));
+      px(c, cx - half, cy + y, col, half * 2 + 1, 1);
+    }
+  }
+  // A round clump with a dark outline: the outline first, so clumps drawn together merge.
+  function clumps(c, list, line, dark, mid, light) {
+    for (const [x, y, r] of list) disk(c, x, y, r + 1, r, line);
+    for (const [x, y, r] of list) disk(c, x, y + 1, r, r - 1, dark);
+    for (const [x, y, r] of list) disk(c, x - 1, y - 1, r - 2, r - 3, mid);
+    for (const [x, y, r] of list) disk(c, x - Math.round(r / 3), y - Math.round(r / 3), Math.max(1, Math.round(r / 3)), Math.max(1, Math.round(r / 4)), light);
+  }
+
+  // The path: a soft curve across the meadow, with a branch up to the pond.
+  const pathY = (x) => 290 + Math.round(26 * Math.sin(x / 80));
+  const pond = { x: 400, y: 116, rx: 72, ry: 46 };
+  const onPath = (x, y) => Math.abs(y - pathY(x)) < 18 || (Math.abs(x - 370) < 16 && y > 140 && y < pathY(370));
+  const inPond = (x, y, pad = 0) => ((x - pond.x) / (pond.rx + pad)) ** 2 + ((y - pond.y) / (pond.ry + pad)) ** 2 < 1;
+
+  // Ground: lush grass with blades, the path, the pond.
+  px(gr, 0, 0, C.grass, W, H);
+  for (let i = 0; i < 900; i++) {
+    const x = Math.floor(rnd() * W), y = Math.floor(rnd() * H);
+    if (rnd() < .7) { px(gr, x, y, C.grassDark); px(gr, x + 2, y, C.grassDark); px(gr, x + 1, y + 1, C.grassDark); }
+    else { px(gr, x, y, C.grassLight); px(gr, x, y + 1, C.grassLight); }
+  }
+  for (let x = -18; x < W + 18; x += 2) disk(gr, x, pathY(x), 16, 15, C.edge);
+  for (let y = 140; y < pathY(370); y += 2) disk(gr, 370, y, 15, 6, C.edge);
+  for (let x = -18; x < W + 18; x += 2) disk(gr, x, pathY(x), 15, 14, C.pathEdge);
+  for (let y = 140; y < pathY(370); y += 2) disk(gr, 370, y, 14, 5, C.pathEdge);
+  for (let x = -18; x < W + 18; x += 2) disk(gr, x, pathY(x) - 1, 13, 12, C.path);
+  for (let y = 140; y < pathY(370); y += 2) disk(gr, 369, y, 12, 4, C.path);
+  for (let i = 0; i < 140; i++) {
+    const x = Math.floor(rnd() * W), y = pathY(x) + Math.floor(rnd() * 20 - 12);
+    px(gr, x, y, rnd() < .5 ? C.pathLight : C.pathEdge, 2, 1);
+  }
+  disk(gr, pond.x, pond.y, pond.rx + 4, pond.ry + 4, C.edge);
+  disk(gr, pond.x, pond.y, pond.rx + 2, pond.ry + 2, C.rim);
+  disk(gr, pond.x, pond.y + 1, pond.rx, pond.ry, C.waterLight);
+  disk(gr, pond.x, pond.y + 3, pond.rx - 3, pond.ry - 4, C.water);
+  disk(gr, pond.x + 8, pond.y + 8, pond.rx - 22, pond.ry - 18, C.waterDeep);
+  for (const [x, y, w] of [[346, 96, 10], [370, 88, 6], [420, 138, 12], [450, 100, 7], [392, 148, 8], [430, 82, 5]]) px(gr, x, y, C.waterLight, w, 1);
+  for (const [x, y] of [[360, 126], [448, 126], [382, 100]]) { disk(gr, x, y, 6, 3, C.line); disk(gr, x, y, 5, 2, C.leafMid); px(gr, x + 1, y - 2, C.water, 3, 2); }
+
+  // Flowers in little clusters, never on the path or in the pond.
+  const petals = ['#ff8fc4', '#ffd84d', '#ffffff', '#c9a6ff', '#ffd84d'];
+  function flower(x, y, col) {
+    px(gr, x, y + 2, C.leaf, 1, 2);
+    px(gr, x - 1, y, col); px(gr, x + 1, y, col); px(gr, x, y - 1, col); px(gr, x, y + 1, col);
+    px(gr, x, y, '#ffb347');
+  }
+  for (let i = 0; i < 40; i++) {
+    const cx = 10 + rnd() * (W - 20), cy = 10 + rnd() * (H - 20), col = petals[i % 5];
+    for (let j = 0; j < 5; j++) {
+      const x = Math.round(cx + rnd() * 18 - 9), y = Math.round(cy + rnd() * 12 - 6);
+      if (!onPath(x, y) && !inPond(x, y, 10)) flower(x, y, col);
+    }
+  }
+
+  const solid = [];                           // circles the player can't walk through
+
+  // Bushes: low round clumps, drawn on the ground.
+  for (const [x, y] of [[20, 120], [12, 230], [96, 96], [200, 40], [280, 60], [176, 192], [480, 190], [548, 120], [544, 330], [430, 404], [300, 410], [120, 400], [20, 330], [250, 330]]) {
+    disk(gr, x, y + 6, 13, 4, C.shade);
+    clumps(gr, [[x - 6, y, 7], [x + 6, y + 1, 7], [x, y - 4, 7]], C.line, C.leaf, C.leafMid, C.leafLight);
+    solid.push({ x, y: y + 2, r: 10 });
+  }
+
+  // Trees: a trunk on the ground, and a top of round clumps drawn over the player.
+  function tree(x, y, pink, topX = 0, topY = 0) {
+    disk(gr, x, y + 3, 18, 6, C.shade);
+    px(gr, x - 5, y - 14, C.trunkLine, 11, 17);
+    px(gr, x - 4, y - 14, C.trunk, 9, 16);
+    px(gr, x + 2, y - 14, C.trunkDark, 2, 16);
+    px(gr, x - 7, y + 1, C.trunkLine, 4, 2); px(gr, x + 4, y + 1, C.trunkLine, 4, 2);
+    const tx = x + topX, ty = y - 26 + topY;
+    const shape = [[tx, ty, 15], [tx - 11, ty + 6, 10], [tx + 11, ty + 6, 10], [tx - 6, ty - 9, 10], [tx + 7, ty - 8, 9]];
+    if (pink) {
+      clumps(tp, shape, C.bloomLine, C.bloom, C.bloomMid, C.bloomLight);
+      for (let i = 0; i < 18; i++) px(tp, tx - 16 + rnd() * 32, ty - 14 + rnd() * 24, '#ffffff');
+    } else clumps(tp, shape, C.line, C.leaf, C.leafMid, C.leafLight);
+    solid.push({ x, y: y - 2, r: 8 });
+  }
+  for (const [x, y] of [[40, 62], [130, 40], [62, 176], [522, 232], [470, 380], [214, 402], [36, 392], [536, 44], [244, 150]]) tree(x, y);
+  tree(150, 150, true);
+
+  function rock(x, y, gap = 0) {
+    disk(gr, x, y + 5 + gap, 11, 3, C.shade);
+    disk(gr, x, y, 11, 8, C.rockLine);
+    disk(gr, x, y, 10, 7, C.rock);
+    disk(gr, x - 1, y - 1, 9, 5, C.rockMid);
+    px(gr, x - 6, y - 5, C.rockLight, 5, 2); px(gr, x - 7, y - 3, C.rockLight, 2, 2);
+    solid.push({ x, y, r: 10 });
+  }
+  rock(200, 230); rock(470, 300); rock(92, 300);
+
+  // The four bugs, on purpose: a floating rock, a tree whose top slipped off,
+  // a flower in the pond and a missing texture.
+  rock(340, 360, 12);
+  tree(300, 230, false, 34, -20);
+  flower(430, 116, '#ff8fc4');
+  for (let y = 0; y < 4; y++) for (let x = 0; x < 4; x++) px(gr, 120 + x * 4, 330 + y * 4, (x + y) % 2 ? '#111' : '#ff00ff', 4, 4);
+
+  // The player: a small character with long purple hair, drawn from strings and outlined.
+  const PAL = { H: '#8f5fd6', h: '#6a40b0', l: '#bb95f2', F: '#ffd9c2', E: '#2a2238', K: '#ff9fb8', C: '#f06aa0', c: '#c94c80', P: '#4b4a7e', B: '#2e2638' };
+  const HEADS = {
+    down: ['....HHHHHH....', '..HHlHHHHHHH..', '.HHllHHHHHHHH.', '.HHHHHHHHHHHH.', 'HHHHHHHHHHHHHH', 'HHHFFFFFFFFHHH', 'HHFFFFFFFFFFHH', 'HHFEEFFFFEEFHH', 'HHFEEFFFFEEFHH', 'HhFKFFFFFFKFhH', 'Hh.FFFFFFFF.hH', 'Hh..CCCCCC..hH', 'Hh.CCCCCCCC.hH', 'h.FCCcCCcCCF.h', '..FCCCCCCCCF..', '...CCCCCCCC...', '...PPPPPPPP...'],
+    up: ['....HHHHHH....', '..HHHHHHHHHH..', '.HHHHHHlHHHHH.', '.HHHHHHHHHHHH.', 'HHHHHHHHHHHHHH', 'HHHHHHHHHHHHHH', 'HHHHHhHHhHHHHH', 'HHHHHHHHHHHHHH', 'HHhHHHHHHHHhHH', 'HHHHHHHHHHHHHH', 'HHHHHHHHHHHHHH', 'HhHHHHHHHHHHhH', 'Hh.HHHHHHHH.hH', '..FCHHHHHHCF..', '..FCCCCCCCCF..', '...CCCCCCCC...', '...PPPPPPPP...'],
+    side: ['...HHHHHH.....', '.HHHHlHHHHH...', 'HHHHllHHHHHH..', 'HHHHHHHHHHHHH.', 'HHHHHHHHHHHHH.', 'HHHHHHFFFFFFH.', 'HHHHHFFFFFFFF.', 'HHHHHFFFFEEFF.', 'HHHHHFFFFEEFF.', 'HhHHHFFFFFFKF.', 'HhHHH.FFFFFF..', 'HhHH..CCCCC...', 'hhH..CCCCCCC..', '.h...CCCFCCC..', '.....CCCFCCC..', '.....CCCCCCC..', '.....PPPPPPP..']
+  };
+  const LEGS = {
+    down: [['...PPP..PPP...', '...PPP..PPP...', '...BBB..BBB...'], ['...PPP..PPP...', '...BBB..PPP...', '........BBB...'], ['...PPP..PPP...', '...PPP..BBB...', '...BBB........']],
+    up: [['...PPP..PPP...', '...PPP..PPP...', '...BBB..BBB...'], ['...PPP..PPP...', '...BBB..PPP...', '........BBB...'], ['...PPP..PPP...', '...PPP..BBB...', '...BBB........']],
+    side: [['.....PPP.PPP..', '.....PPP.PPP..', '.....BBB.BBB..'], ['....PPP..PPP..', '...BBB...PPP..', '.........BBB..'], ['.....PPP.PPP..', '.....PPP.BBB..', '.....BBB......']]
+  };
+  function sprite(rows) {
+    const c = document.createElement('canvas');
+    c.width = 16; c.height = rows.length + 2;
+    const x = c.getContext('2d');
+    const filled = (i, j) => rows[j] && PAL[rows[j][i]];
+    for (let j = -1; j <= rows.length; j++) for (let i = -1; i <= 14; i++) {
+      if (filled(i, j)) continue;
+      if (filled(i - 1, j) || filled(i + 1, j) || filled(i, j - 1) || filled(i, j + 1)) px(x, i + 1, j + 1, '#2a1e3a');
+    }
+    rows.forEach((r, j) => [...r].forEach((ch, i) => { if (PAL[ch]) px(x, i + 1, j + 1, PAL[ch]); }));
+    return c;
+  }
+  const frames = {};
+  for (const dir in HEADS) frames[dir] = LEGS[dir].map((legs) => sprite(HEADS[dir].concat(legs)));
+
+  const me = { x: 300, y: 300, dir: 'down', flip: false, step: 0, target: null };
+  const keys = {};
+  addEventListener('keydown', (e) => {
+    if (e.key.startsWith('Arrow')) { keys[e.key] = true; e.preventDefault(); me.target = null; }
+  });
+  addEventListener('keyup', (e) => { keys[e.key] = false; });
+  canvas.addEventListener('pointerdown', (e) => {
+    const r = canvas.getBoundingClientRect();
+    me.target = { x: camera.x + (e.clientX - r.left) * 320 / r.width, y: camera.y + (e.clientY - r.top) * 240 / r.height };
+  });
+
+  const blocked = (x, y) => x < 8 || y < 20 || x > W - 8 || y > H - 2 || inPond(x, y, 3) || solid.some((s) => (x - s.x) ** 2 + (y - s.y) ** 2 < s.r ** 2);
+
+  function update() {
+    let dx = (keys.ArrowRight ? 1 : 0) - (keys.ArrowLeft ? 1 : 0);
+    let dy = (keys.ArrowDown ? 1 : 0) - (keys.ArrowUp ? 1 : 0);
+    if (me.target) {
+      const tx = me.target.x - me.x, ty = me.target.y - me.y, d = Math.hypot(tx, ty);
+      if (d < 2) me.target = null; else { dx = tx / d; dy = ty / d; }
+    }
+    const len = Math.hypot(dx, dy);
+    if (!len) { me.step = 0; return; }
+    const speed = 1.3;
+    const nx = me.x + dx / len * speed, ny = me.y + dy / len * speed;
+    if (!blocked(nx, me.y)) me.x = nx;
+    if (!blocked(me.x, ny)) me.y = ny;
+    if (Math.abs(dx) > Math.abs(dy)) { me.dir = 'side'; me.flip = dx < 0; } else me.dir = dy < 0 ? 'up' : 'down';
+    me.step += 0.12;
+  }
+
+  function draw() {
+    camera.x = Math.round(Math.max(0, Math.min(W - 320, me.x - 160)));
+    camera.y = Math.round(Math.max(0, Math.min(H - 240, me.y - 130)));
+    g.imageSmoothingEnabled = false;
+    g.drawImage(ground, -camera.x, -camera.y);
+    const img = frames[me.dir][me.step ? 1 + (Math.floor(me.step) % 2) : 0];
+    const x = Math.round(me.x - camera.x), y = Math.round(me.y - camera.y);
+    disk(g, x, y, 6, 2, C.shade);
+    if (me.flip) { g.save(); g.scale(-1, 1); g.drawImage(img, -x - 8, y - img.height + 1); g.restore(); }
+    else g.drawImage(img, x - 8, y - img.height + 1);
+    g.drawImage(tops, -camera.x, -camera.y);
+  }
+
+  (function loop() { update(); draw(); requestAnimationFrame(loop); })();
+})();
+</script>
+<script src="../playpin.js"></script>
+<script>
+  Playpin.init({
+    canvas: document.getElementById('game'),
+    id: 'playpin-demo',
+    getCamera: () => camera,
+    getScene: () => 'meadow'
+  });
+</script>
+</body>
+</html>

@@ -1,0 +1,556 @@
+import gzip, json, os, pathlib, re, shutil, subprocess, sys
+from playwright.sync_api import sync_playwright
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+PAGE = (ROOT / 'test' / 'page.html').as_uri()
+fails = []
+def check(name, ok):
+    print(('ok   ' if ok else 'FAIL ') + name)
+    if not ok: fails.append(name)
+
+# Words that must not appear in the published files can be listed in .leftovers, one per line.
+# The file stays out of the repository, so the check runs only where it exists.
+leftovers = ROOT / '.leftovers'
+if leftovers.exists():
+    words = [w.strip() for w in leftovers.read_text().splitlines() if w.strip()]
+    for name in ['playpin.js', 'demo/index.html', 'README.md', 'CHANGELOG.md', 'CONTRIBUTING.md', 'SECURITY.md', 'test/page.html', 'test/run.py', 'media/record.py']:
+        src = (ROOT / name).read_text()
+        check('no listed leftovers in %s' % name, not any(re.search(re.escape(w), src, re.I) for w in words))
+else:
+    print('skip leftover scan: no .leftovers file')
+
+# The release files agree: one version everywhere, and playpin.min.js is the minified playpin.js.
+version = json.loads((ROOT / 'package.json').read_text())['version']
+minified = (ROOT / 'playpin.min.js').read_bytes()
+source = (ROOT / 'playpin.js').read_text()
+check('release: playpin.js says version %s' % version, "version: '%s'" % version in source and source.startswith('/*! Playpin %s ' % version))
+check('release: playpin.min.js has the license line with the version', minified.startswith(('/*! Playpin %s ' % version).encode()) and b'MIT License' in minified[:200])
+check('release: CHANGELOG has the version', ('## %s' % version) in (ROOT / 'CHANGELOG.md').read_text())
+
+# Size budget for the minified file that ships: 21 KB, and 9 KB gzipped.
+packed = len(gzip.compress(minified, 9))
+print('     playpin.min.js %d bytes, gzipped %d bytes' % (len(minified), packed))
+check('size: minified file is under 21 KB', len(minified) < 21 * 1024)
+check('size: gzipped file is under 9 KB', packed < 9 * 1024)
+esbuild = os.environ.get('ESBUILD') or shutil.which('esbuild')
+if esbuild:
+    fresh = subprocess.run([esbuild, str(ROOT / 'playpin.js'), '--minify', '--legal-comments=inline'], capture_output=True, check=True).stdout
+    check('release: playpin.min.js is up to date with playpin.js', fresh.strip() == minified.strip())
+else:
+    print('skip freshness check of playpin.min.js: esbuild not found (install it, or set ESBUILD to its path)')
+
+with sync_playwright() as p:
+    for name, kw in [('desktop', dict(viewport={'width': 1024, 'height': 800})),
+                     ('mobile', dict(**p.devices['iPhone 13']))]:
+        browser = p.chromium.launch()
+        ctx = browser.new_context(**kw)
+        requests = []
+        if name == 'mobile':  # headless Chromium has no share menu, so stand in for it
+            ctx.add_init_script("navigator.canShare = () => true; navigator.share = (d) => { window.shared = d.files[0]; return Promise.resolve(); };")
+        page = ctx.new_page()
+        page.on('request', lambda r: requests.append(r.url) if not r.url.startswith('file:') else None)
+        errors = []
+        page.on('pageerror', lambda e: errors.append(str(e)))
+        page.goto(PAGE)
+        page.wait_for_timeout(200)
+        s = lambda sel: page.locator('[data-playpin]').locator(sel)
+
+        s('.fab').click()
+        box = page.locator('#game').bounding_box()
+        # click 40% / 50% into the canvas: game px (128,120) -> world (100+64, 50+60)
+        tap = page.touchscreen.tap if name == 'mobile' else page.mouse.click
+        tap(box['x'] + box['width'] * 0.4, box['y'] + box['height'] * 0.5)
+        page.wait_for_timeout(100)
+        check(name + ': note sheet opens', s('.sheet').is_visible())
+        page.wait_for_timeout(50)
+        focused = page.evaluate("document.querySelector('[data-playpin]').shadowRoot.activeElement?.tagName || ''")
+        check(name + (': keyboard waits until the note is tapped' if name == 'mobile' else ': note field gets focus'), (focused == 'TEXTAREA') == (name == 'desktop'))
+        # Drag before saving: 40 screen px is 10 world px (canvas scale 2, zoom 2).
+        sx, sy = box['x'] + box['width'] * 0.4, box['y'] + box['height'] * 0.5
+        if name == 'mobile':
+            cdp = ctx.new_cdp_session(page)
+            for t, dx in [('touchStart', 0), ('touchMove', 20), ('touchMove', 40), ('touchEnd', 40)]:
+                cdp.send('Input.dispatchTouchEvent', {'type': t, 'touchPoints': [] if t == 'touchEnd' else [{'x': sx + dx, 'y': sy}]})
+        else:
+            page.mouse.move(sx, sy); page.mouse.down(); page.mouse.move(sx + 20, sy); page.mouse.move(sx + 40, sy); page.mouse.up()
+        check(name + ': dragging moves the new pin', 'x 174 y 110' in s('label').inner_text())
+        # Drag it back, so the checks below can use the original spot.
+        if name == 'mobile':
+            for t, dx in [('touchStart', 40), ('touchMove', 0), ('touchEnd', 0)]:
+                cdp.send('Input.dispatchTouchEvent', {'type': t, 'touchPoints': [] if t == 'touchEnd' else [{'x': sx + dx, 'y': sy}]})
+        else:
+            page.mouse.move(sx + 40, sy); page.mouse.down(); page.mouse.move(sx, sy); page.mouse.up()
+        check(name + ': sheet stays open while dragging', s('.sheet').is_visible())
+        page.mouse.move(sx + 200, sy + 100)
+        check(name + ': the pin stays put after letting go', 'x 164 y 110' in s('label').inner_text())
+        s('textarea').fill('rock blocks the path')
+        s('textarea').press('Enter')
+        pins = page.evaluate('pp.pins')
+        check(name + ': pin saved in world coordinates', len(pins) == 1 and pins[0]['x'] == 164 and pins[0]['y'] == 110 and pins[0]['scene'] == 'forest')
+        check(name + ': game did not receive the click', page.evaluate('gameClicks') == 0)
+        check(name + ': typing did not reach the game', page.evaluate('gameKeys') == 0)
+        page.keyboard.press('ArrowUp')
+        check(name + ': after saving, keys reach the game again', page.evaluate('gameKeys') > 0)
+        page.evaluate('gameKeys = 0')
+        s('.open').click()
+        check(name + ': list shows the pin', '1. [forest · x 164 y 110]' in s('ol').inner_text())
+        check(name + ': copy text format', page.evaluate('pp.text()').endswith('1. [forest · x 164 y 110 · magenta] rock blocks the path'))
+
+        if name == 'desktop':
+            with page.expect_download() as d: s('.export').click()
+            f = d.value
+            check('desktop: download file name', f.suggested_filename.startswith('playpin-test-') and f.suggested_filename.endswith('.txt'))
+            check('desktop: download holds the list', open(f.path()).read() == page.evaluate('pp.text()'))
+            check('desktop: the list uses local time', page.evaluate("pp.text().split('\\n')[0].endsWith(new Date().toLocaleString('sv-SE').slice(0, 16))"))
+        else:
+            check('mobile: phones get Share', s('.export').inner_text() == 'Share')
+            s('.export').click(); page.wait_for_timeout(100)
+            check('mobile: share sends the file', page.evaluate("window.shared ? window.shared.text() : ''") == page.evaluate('pp.text()'))
+        s('.clear').click()
+        check(name + ': clear empties the list', page.evaluate('pp.pins.length') == 0)
+        s('.toast button').click()
+        check(name + ': undo restores the pins', page.evaluate('pp.pins.length') == 1)
+
+        page.reload(); page.wait_for_timeout(200)
+        check(name + ': pins survive a reload', page.evaluate('pp.pins.length') == 1)
+
+        page.evaluate('pp.setReviewing(true)')
+        s('.open').click()
+        s('.clear').click()
+        page.reload(); page.wait_for_timeout(200)
+        s('.fab').click()
+        s('.undo').click()
+        check(name + ': undo works after clear and reload', page.evaluate('pp.pins.length') == 1)
+        s('.open').click()
+        s('li button[aria-label^="Delete"]').click()
+        check(name + ': delete removes the pin', page.evaluate('pp.pins.length') == 0)
+        s('.undo').click()
+        check(name + ': undo brings a deleted pin back', page.evaluate('pp.pins.length') == 1)
+        tap(box['x'] + 30, box['y'] + 30)
+        s('textarea').fill('wrong spot'); s('textarea').press('Enter')
+        s('.undo').click()
+        check(name + ': undo removes a misplaced pin', page.evaluate('pp.pins.length') == 1)
+
+        tap(box['x'] + 10, box['y'] + 10)
+        s('.cancel').click()
+        check(name + ': cancel adds nothing', page.evaluate('pp.pins.length') == 1)
+
+        page.evaluate("document.head.insertAdjacentHTML('beforeend', '<style>button{display:none!important}</style>')")
+        check(name + ': page CSS does not reach Playpin', s('.switch').is_visible())
+
+        s('.dot').click()
+        s('.swatches button[aria-label="Turquoise"]').click()
+        page.evaluate('pp.setReviewing(true)')
+        tap(box['x'] + 60, box['y'] + 60)
+        s('textarea').fill('second color'); s('textarea').press('Enter')
+        page.evaluate('pp.setReviewing(false)')
+        cols = [p['color'] for p in page.evaluate('pp.pins')]
+        check(name + ': each pin keeps its own color', cols == ['#e23fc8', '#1fc8d6'])
+        check(name + ': color is in the copied text', '· turquoise] second color' in page.evaluate('pp.text()'))
+        check(name + ': color picker changes the color', s('.dot span').evaluate("e => getComputedStyle(e).backgroundColor") == 'rgb(31, 200, 214)')
+        page.reload(); page.wait_for_timeout(200)
+        check(name + ': chosen color is remembered', s('.dot span').evaluate("e => getComputedStyle(e).backgroundColor") == 'rgb(31, 200, 214)')
+
+        page.evaluate('pp.setReviewing(true)')
+        s('.open').click()
+        check(name + ': list opens', s('ol').is_visible())
+        s('.open').click()
+        check(name + ': list closes', not s('ol').is_visible())
+        s('.switch').click()
+        check(name + ': switch off shows only the round button', s('.fab').is_visible() and not s('.bar').is_visible())
+
+        # A long session: 2000 pins load, draw and list without errors.
+        page.evaluate("localStorage.setItem('playpin:test', JSON.stringify({format: 1, next: 2001, history: [], pins: Array.from({length: 2000}, (_, i) => ({nr: i + 1, scene: 'forest', x: 100 + i % 160, y: 50 + i % 120, color: '#e23fc8', text: 'note ' + (i + 1)}))}))")
+        page.reload(); page.wait_for_timeout(300)
+        page.evaluate('pp.setReviewing(true)')
+        s('.open').click()
+        check(name + ': 2000 pins load and list', s('li').count() == 2000 and s('.badge').inner_text() == '2000')
+        if name == 'desktop':
+            # Keyboard: the round button, the switch, the list and Escape.
+            page.evaluate('pp.setReviewing(false)')
+            active = lambda: page.evaluate("document.querySelector('[data-playpin]').shadowRoot.activeElement?.className || ''")
+            s('.fab').focus(); page.keyboard.press('Enter')
+            check('desktop: Enter on the round button starts reviewing, focus on the switch', page.evaluate('pp.pins.length') >= 0 and 'switch' in active() and s('.bar').is_visible())
+            for _ in range(4):
+                if 'open' in active(): break
+                page.keyboard.press('Tab')
+            check('desktop: Tab reaches the list button', 'open' in active())
+            page.keyboard.press('Enter'); page.keyboard.press('Tab')
+            check('desktop: list rows are reachable by keyboard', 'row' in active())
+            page.keyboard.press('Escape')
+            check('desktop: Escape closes the list and returns focus', not s('ol').is_visible() and 'open' in active())
+            check('desktop: color button names the color', s('.dot').get_attribute('aria-label').startswith('Pin color: '))
+            s('.switch').focus(); page.keyboard.press('Space')
+            check('desktop: switching off moves focus to the round button', 'fab' in active())
+        check(name + ': no network requests', requests == [])
+        check(name + ': no JS errors', errors == [])
+        browser.close()
+
+    # Notes and undo while a note is open, toasts, editing, input reaching the game, showPins,
+    # destroy(), redrawing, contrast and button sizes.
+    def fresh(extra_ctx=None, init_script=None, viewport=(1024, 800)):
+        browser = p.chromium.launch()
+        ctx = browser.new_context(viewport={'width': viewport[0], 'height': viewport[1]}, **(extra_ctx or {}))
+        if init_script: ctx.add_init_script(init_script)
+        page = ctx.new_page()
+        errs = []
+        page.on('pageerror', lambda e: errs.append(str(e)))
+        page.goto(PAGE); page.wait_for_timeout(200)
+        page.evaluate('pp.setReviewing(true)')
+        return browser, page, errs, lambda sel: page.locator('[data-playpin]').locator(sel), page.locator('#game').bounding_box()
+    def add(page, s, box, x, y, note='n'):
+        page.mouse.click(box['x'] + x, box['y'] + y); s('textarea').fill(note); s('textarea').press('Enter')
+    # Bounding box of drawn pixels on Playpin's overlay, or None.
+    INK = """() => { const c = document.querySelector('[data-playpin]').shadowRoot.querySelector('canvas');
+        const d = c.getContext('2d').getImageData(0, 0, c.width, c.height).data; let x0 = 1e9, x1 = -1;
+        for (let i = 3; i < d.length; i += 4) if (d[i]) { const x = (i >> 2) % c.width; x0 = Math.min(x0, x); x1 = Math.max(x1, x); }
+        return x1 < 0 ? null : [x0, x1]; }"""
+
+    browser, page, errs, s, box = fresh()
+    page.mouse.click(box['x'] + 100, box['y'] + 100)
+    check('undo and clear are off while a note is open', s('.undo').is_disabled() and s('.clear').is_disabled())
+    page.keyboard.press('Escape')
+    add(page, s, box, 100, 100)
+    page.mouse.click(box['x'] + 200, box['y'] + 100)
+    page.keyboard.press('Control+z')
+    check('Ctrl+Z does nothing while a note is open', page.evaluate('pp.pins.length') == 1)
+    page.keyboard.press('Escape')
+    s('.open').click(); s('.clear').click()
+    add(page, s, box, 120, 100)
+    check('numbering restarts after Clear all', [x['nr'] for x in page.evaluate('pp.pins')] == [1])
+
+    page.evaluate('pp.setReviewing(true)')
+    s('.open').click() if not s('ol').is_visible() else None
+    add(page, s, box, 140, 100, 'two')
+    s('li button[aria-label="Delete pin 2"]').click()
+    check('deleting shows a toast with Undo', s('.toast button').is_visible())
+    add(page, s, box, 160, 100, 'three')
+    check('a new step hides the old toast', not s('.toast').is_visible())
+
+    s('.row').first.click()
+    check('edit: tapping a row opens its note', s('.sheet').is_visible() and s('textarea').input_value() == 'three' and 'Edit pin' in s('label').inner_text())
+    s('textarea').fill('a much longer note about the broken fence')
+    s('textarea').press('Enter')
+    check('edit: the note is updated', page.evaluate('pp.pins.find(p => p.nr === 3).text') == 'a much longer note about the broken fence')
+    s('.undo').click()
+    check('edit: undo brings the old note back', page.evaluate('pp.pins.find(p => p.nr === 3).text') == 'three')
+    page.reload(); page.wait_for_timeout(200)
+    check('edit: pins and numbering survive a reload', [x['nr'] for x in page.evaluate('pp.pins')] == [1, 3])
+
+    page.evaluate('pp.setReviewing(true)')
+    page.evaluate("window.moves = 0; document.getElementById('game').addEventListener('pointermove', () => moves++)")
+    page.mouse.move(box['x'] + 50, box['y'] + 50); page.mouse.move(box['x'] + 90, box['y'] + 60)
+    check('the game gets no pointer moves while reviewing', page.evaluate('moves') == 0)
+    page.mouse.click(box['x'] + 200, box['y'] + 150, button='right')
+    check('right-click does not place a pin', not s('.sheet').is_visible())
+
+    page.evaluate('pp.setReviewing(false)')
+    shown = page.evaluate(INK)
+    page.evaluate("pp.destroy()")
+    check('destroy() removes Playpin', page.evaluate("document.querySelector('[data-playpin]')") is None)
+    page.evaluate("window.gameClicks = 0")
+    page.mouse.click(box['x'] + 30, box['y'] + 30)
+    check('destroy() gives the game its clicks back', page.evaluate('gameClicks') == 1)
+    page.evaluate("window.pp = Playpin.init({ canvas: c, id: 'test', getCamera: () => window.camera, getScene: () => 'forest', showPins: 'reviewing' })")
+    page.wait_for_timeout(100)
+    check('init() works again after destroy(), with the saved pins', page.evaluate('pp.pins.length') == 2)
+    check('showPins: pins show while playing by default', shown is not None)
+    check('showPins "reviewing": pins hide while playing', page.evaluate(INK) is None)
+    page.evaluate('pp.setReviewing(true)'); page.wait_for_timeout(50)
+    check('showPins "reviewing": pins show while reviewing', page.evaluate(INK) is not None)
+    before = page.evaluate(INK)
+    page.evaluate("c.width = 640; c.height = 480"); page.wait_for_timeout(50)
+    check('pins are redrawn when the game resolution changes', page.evaluate(INK) != before)
+    check('contrast: Save uses the deeper magenta', s('.primary').evaluate('e => getComputedStyle(e).backgroundColor') == 'rgb(196, 42, 169)')
+    small = [b.evaluate('e => Math.min(e.offsetWidth, e.offsetHeight)') for b in s('.bar button').all()]
+    check('bar buttons are at least 44 px', min(small) >= 44)
+    check('review 01: no JS errors', errs == [])
+    browser.close()
+
+    # Two tabs with the same game share one list instead of overwriting each other.
+    browser = p.chromium.launch(); ctx = browser.new_context(viewport={'width': 1024, 'height': 800})
+    tabs = [ctx.new_page(), ctx.new_page()]
+    for t in tabs: t.goto(PAGE); t.wait_for_timeout(200); t.evaluate('pp.setReviewing(true)')
+    for i, t in enumerate(tabs):
+        ts = lambda sel, t=t: t.locator('[data-playpin]').locator(sel); tb = t.locator('#game').bounding_box()
+        add(t, ts, tb, 100 + i * 50, 100, 'tab %d' % (i + 1)); t.wait_for_timeout(100)
+    texts = [x['text'] for x in tabs[0].evaluate('pp.pins')]
+    check('Two tabs: both pins are kept, with their own numbers', texts == ['tab 1', 'tab 2'] and [x['nr'] for x in tabs[1].evaluate('pp.pins')] == [1, 2])
+    t0s = lambda sel: tabs[0].locator('[data-playpin]').locator(sel)
+    t0s('.open').click(); t0s('.row').last.click()
+    t1s = lambda sel: tabs[1].locator('[data-playpin]').locator(sel)
+    add(tabs[1], t1s, tabs[1].locator('#game').bounding_box(), 200, 150, 'tab 2 again'); tabs[0].wait_for_timeout(100)
+    t0s('textarea').fill('tab 1, edited'); t0s('textarea').press('Enter'); tabs[1].wait_for_timeout(100)
+    check('Two tabs: an edit made while the other tab saved is kept', [x['text'] for x in tabs[1].evaluate('pp.pins')] == ['tab 1, edited', 'tab 2', 'tab 2 again'])
+    browser.close()
+
+    # Line breaks, the game's own text fields, bad colors in storage.
+    bad = "localStorage.setItem('playpin:color', 'url(x)'); localStorage.setItem('playpin:test', JSON.stringify({format: 1, next: 2, history: [], pins: [{nr: 1, x: 1, y: 2, text: 'ok', color: 5}]}))"
+    browser, page, errs, s, box = fresh(init_script=bad)
+    check('a bad saved color is not used', s('.dot').get_attribute('aria-label') == 'Pin color: magenta')
+    check('a pin with a bad color gets the default', page.evaluate('pp.pins[0].color') == '#e23fc8' and errs == [])
+    page.mouse.click(box['x'] + 100, box['y'] + 100)
+    s('textarea').fill('first line'); s('textarea').press('Shift+Enter'); s('textarea').type('second line'); s('textarea').press('Enter')
+    check('a note with line breaks stays on one line in the text', page.evaluate('pp.text()').split('\n')[-1].endswith('first line / second line'))
+    page.evaluate("document.body.insertAdjacentHTML('beforeend', '<input id=chat>')")
+    page.focus('#chat'); page.keyboard.press('Control+z')
+    check("Ctrl+Z in the game's own text field leaves the pins alone", page.evaluate('pp.pins.length') == 2)
+    browser.close()
+
+    # The note never covers its pin, destroy() right after opening a note,
+    # a getCamera that throws, and the round button's tooltip.
+    browser = p.chromium.launch(); page = browser.new_page(viewport={'width': 640, 'height': 480})
+    errors, warnings = [], []
+    page.on('pageerror', lambda e: errors.append(str(e)))
+    page.on('console', lambda m: warnings.append(m.text) if m.type == 'warning' else None)
+    page.goto(PAGE); page.wait_for_timeout(200)
+    page.evaluate("document.body.style.margin = 0; c.style.cssText = 'width: 640px; height: 480px; margin: 0'")
+    s = lambda sel: page.locator('[data-playpin]').locator(sel)
+    check('the round button says what it does', s('.fab').get_attribute('title') == 'Start reviewing (F2)')
+    page.evaluate('pp.setReviewing(true)')
+    for y in (395, 60):
+        page.mouse.click(320, y); page.wait_for_timeout(50)
+        b = s('.sheet').bounding_box()
+        check('a pin at y %d is not covered by the note' % y, not (b['y'] <= y <= b['y'] + b['height']))
+        page.keyboard.press('Escape')
+    page.mouse.click(320, 300); page.evaluate('pp.destroy()'); page.wait_for_timeout(100)
+    check('destroy() right after opening a note gives no error', errors == [])
+    page.evaluate("window.pp = Playpin.init({ canvas: c, id: 'cam', getCamera: () => { throw new Error('not ready') } })"); page.wait_for_timeout(300)
+    check('a getCamera that throws is reported once', errors == [] and sum('getCamera threw' in w for w in warnings) == 1)
+    browser.close()
+
+    # Storage that refuses to save, broken data, and data from another format.
+    browser, page, errs, s, box = fresh(init_script="Storage.prototype.setItem = () => { throw new Error('full') }")
+    add(page, s, box, 100, 100)
+    check('a failed save is shown', 'not being saved' in s('.toast').inner_text())
+    check('pins stay in memory and can be exported', page.evaluate('pp.pins.length') == 1 and 'n' in page.evaluate('pp.text()'))
+    browser.close()
+    bad = "localStorage.setItem('playpin:test', JSON.stringify({format: 1, next: 2, history: [{type: 'clear'}, {type: 'nope'}], pins: [{nr: 5, x: 1, y: 2, text: 'ok'}, {nr: 'x'}, null, {nr: 6, x: 'a', y: 1}]}))"
+    browser, page, errs, s, box = fresh(init_script=bad)
+    check('broken pins are left out when loading', [x['nr'] for x in page.evaluate('pp.pins')] == [5])
+    add(page, s, box, 100, 100)
+    check('numbering continues after the highest pin', [x['nr'] for x in page.evaluate('pp.pins')] == [5, 6])
+    check('broken undo steps are left out', s('.undo').is_enabled() and errs == [])
+    browser.close()
+    other = "if (!sessionStorage.done) { sessionStorage.done = 1; localStorage.setItem('playpin:test', JSON.stringify({format: 2, pins: [1]})) }"
+    browser, page, errs, s, box = fresh(init_script=other)
+    add(page, s, box, 100, 100)
+    check('data from another format is not overwritten', page.evaluate("JSON.parse(localStorage.getItem('playpin:test')).format") == 2 and 'not being saved' in s('.toast').inner_text())
+    browser.close()
+
+    # A second finger does not move a pin that the first finger is dragging.
+    browser = p.chromium.launch(); ctx = browser.new_context(**p.devices['iPhone 13']); page = ctx.new_page()
+    page.goto(PAGE); page.wait_for_timeout(200); page.evaluate('pp.setReviewing(true)')
+    s = lambda sel: page.locator('[data-playpin]').locator(sel); box = page.locator('#game').bounding_box()
+    cdp = ctx.new_cdp_session(page); x0, y0 = box['x'] + 100, box['y'] + 100
+    touches = lambda t, pts: cdp.send('Input.dispatchTouchEvent', {'type': t, 'touchPoints': [{'x': x, 'y': y, 'id': i} for i, x, y in pts]})
+    touches('touchStart', [(1, x0, y0)]); first = s('label').inner_text()
+    touches('touchStart', [(1, x0, y0), (2, x0 + 60, y0)]); touches('touchMove', [(1, x0, y0), (2, x0 + 120, y0 + 40)])
+    touches('touchEnd', [])
+    check('a second finger does not move the pin', s('label').inner_text() == first)
+    browser.close()
+
+    # Narrow phones and landscape keep every control on screen.
+    for w, h in [(320, 568), (844, 390), (1024, 500)]:
+        browser = p.chromium.launch(); page = browser.new_page(viewport={'width': w, 'height': h}, has_touch=True)
+        page.goto(PAGE); page.wait_for_timeout(200)
+        page.evaluate("document.getElementById('game').style.cssText = 'width: 100%; height: auto'")
+        page.evaluate('pp.setReviewing(true)'); page.wait_for_timeout(50)
+        s = lambda sel: page.locator('[data-playpin]').locator(sel)
+        s('.open').click(); page.wait_for_timeout(50)
+        inside = lambda sel: s(sel).evaluate('e => { const r = e.getBoundingClientRect(); return r.left >= 0 && r.right <= innerWidth && r.top >= 0 && r.bottom <= innerHeight }')
+        check('%dx%d bar and list stay on screen' % (w, h), inside('.bar') and inside('.list'))
+        s('.dot').click(); page.wait_for_timeout(50)
+        check('%dx%d color card stays on screen' % (w, h), inside('.swatches'))
+        browser.close()
+
+    # With reduced motion, nothing animates.
+    browser = p.chromium.launch(); page = browser.new_page(reduced_motion='reduce')
+    page.goto(PAGE); page.wait_for_timeout(200)
+    check('reduced motion turns off transitions', page.locator('[data-playpin]').locator('.track').evaluate('e => getComputedStyle(e).transitionDuration') == '0s')
+    browser.close()
+
+    # 2000 pins on screen with the camera moving every frame, measured.
+    many = "localStorage.setItem('playpin:test', JSON.stringify({format: 1, next: 2001, history: [], pins: Array.from({length: 2000}, (_, i) => ({nr: i + 1, scene: 'forest', x: 100 + (i * 37) % 160, y: 50 + (i * 53) % 120, color: '#1fc8d6', text: 'n'}))}))"
+    for name, cpu in [('desktop', 1), ('phone, CPU 4x slower', 4)]:
+        browser = p.chromium.launch(); ctx = browser.new_context(); ctx.add_init_script(many); page = ctx.new_page()
+        if cpu > 1: ctx.new_cdp_session(page).send('Emulation.setCPUThrottlingRate', {'rate': cpu})
+        page.goto(PAGE); page.wait_for_timeout(300)
+        fps = page.evaluate("new Promise(r => { let n = 0; const t0 = performance.now(); (function f() { n++; camera.x += 0.5; if (performance.now() - t0 < 2000) requestAnimationFrame(f); else r(n / 2); })(); })")
+        print('     %s: %.0f frames per second with 2000 pins and a moving camera' % (name, fps))
+        check('%s keeps at least %d fps' % (name, 50 if cpu == 1 else 10), fps >= (50 if cpu == 1 else 10))
+        browser.close()
+
+    # The demo: loads without errors or network requests, and a pin lands at the world spot under the pointer.
+    browser = p.chromium.launch(); page = browser.new_page(viewport={'width': 760, 'height': 1000})
+    requests, errors = [], []
+    page.on('request', lambda r: requests.append(r.url) if not r.url.startswith('file:') else None)
+    page.on('pageerror', lambda e: errors.append(str(e)))
+    page.goto((ROOT / 'demo' / 'index.html').as_uri()); page.wait_for_timeout(300)
+    page.keyboard.down('ArrowRight'); page.wait_for_timeout(1200); page.keyboard.up('ArrowRight')
+    cam = page.evaluate('camera'); s = lambda sel: page.locator('[data-playpin]').locator(sel)
+    s('.fab').click(); box = page.locator('#game').bounding_box()
+    page.mouse.click(box['x'] + box['width'] / 2, box['y'] + box['height'] / 2)
+    s('textarea').fill('floating rock'); s('textarea').press('Enter')
+    stored = page.evaluate("JSON.parse(localStorage.getItem('playpin:playpin-demo')).pins[0]")
+    check('demo: the camera follows the player', cam['x'] > 0)
+    check('demo: a pin lands at the world spot under the pointer', abs(stored['x'] - (cam['x'] + 160)) <= 1 and abs(stored['y'] - (cam['y'] + 120)) <= 1 and stored['scene'] == 'meadow')
+    check('demo: no errors or network requests', errors == [] and requests == [])
+    browser.close()
+
+    # The minified file works on its own: a pin can be placed and listed.
+    browser = p.chromium.launch(); page = browser.new_page(viewport={'width': 800, 'height': 700})
+    errors = []; page.on('pageerror', lambda e: errors.append(str(e)))
+    page.set_content('<canvas id="c" width="320" height="240" style="width:640px;height:480px;display:block"></canvas>')
+    page.add_script_tag(content=minified.decode())
+    page.evaluate("window.pp = Playpin.init({ canvas: c, id: 'min' }); pp.setReviewing(true)")
+    page.mouse.click(100, 100); page.locator('[data-playpin]').locator('textarea').fill('minified'); page.keyboard.press('Enter')
+    check('release: playpin.min.js works on its own', page.evaluate('Playpin.version') == version and page.evaluate('pp.pins[0].text') == 'minified' and errors == [])
+    browser.close()
+
+    # A strict page: no inline styles, and Trusted Types for HTML.
+    CSP = "default-src 'none'; script-src 'self'; style-src 'self'; require-trusted-types-for 'script'; trusted-types playpin"
+    browser = p.chromium.launch()
+    page = browser.new_page()
+    def serve(route):
+        name = route.request.url.split('/')[-1]
+        body = (ROOT / 'playpin.js').read_text() if name == 'playpin.js' else (ROOT / 'test' / 'page.html').read_text().replace('../playpin.js', 'playpin.js')
+        if name == 'page.html':  # move the inline test scripts into a file, as such a site would
+            body = re.sub(r'<style>.*?</style>', '', body, flags=re.S)
+            body = re.sub(r'<script>(.*?)</script>', lambda m: '<script src="inline%d.js"></script>' % serve.n.__next__(), body, flags=re.S)
+        if name.startswith('inline'):
+            body = re.findall(r'<script>(.*?)</script>', (ROOT / 'test' / 'page.html').read_text(), re.S)[int(name[6])]
+        route.fulfill(body=body, headers={'content-type': 'text/javascript' if name.endswith('.js') else 'text/html', 'content-security-policy': CSP})
+    serve.n = iter(range(9))
+    page.route('http://strict.test/**', serve)
+    violations = []
+    page.on('console', lambda m: violations.append(m.text) if 'Content Security Policy' in m.text or 'Trusted' in m.text else None)
+    errors = []
+    page.on('pageerror', lambda e: errors.append(str(e)))
+    page.goto('http://strict.test/page.html'); page.wait_for_timeout(300)
+    s = lambda sel: page.locator('[data-playpin]').locator(sel)
+    s('.fab').click()
+    check('strict CSP: Playpin is styled', s('.bar').evaluate('e => getComputedStyle(e).borderRadius') == '999px')
+    box = page.locator('#game').bounding_box()
+    page.mouse.click(box['x'] + 100, box['y'] + 100)
+    s('textarea').fill('strict'); s('textarea').press('Enter')
+    s('.open').click()
+    check('strict CSP: pins work', page.evaluate('pp.pins.length') == 1 and s('li').count() == 1)
+    check('strict CSP: no violations or errors', violations == [] and errors == [])
+    if violations or errors: print(violations[:5], errors[:5])
+    browser.close()
+
+def start(p, init=None, vp=(1024, 800), ctx=None):
+    b = p.chromium.launch(); c = ctx or b.new_context(viewport={'width': vp[0], 'height': vp[1]})
+    if init: c.add_init_script(init)
+    page = c.new_page(); errs = []; warns = []
+    page.on('pageerror', lambda e: errs.append(str(e))); page.on('console', lambda m: warns.append(m.text) if m.type == 'warning' else None)
+    page.goto(PAGE); page.wait_for_timeout(200)
+    return b, page, errs, warns, (lambda s: page.locator('[data-playpin]').locator(s)), page.locator('#game').bounding_box()
+def add(page, s, box, x, y, t):
+    page.mouse.click(box['x'] + x, box['y'] + y); s('textarea').fill(t); s('textarea').press('Enter')
+
+# Edge cases: tabs, broken undo history, storage warnings, game hooks that throw, async work
+# after destroy(), a failed init, the note's place, and reduced motion.
+with sync_playwright() as p:
+    # Edit a pin that another tab deletes meanwhile.
+    b = p.chromium.launch(); ctx = b.new_context(viewport={'width': 1024, 'height': 800})
+    tabs = [ctx.new_page(), ctx.new_page()]
+    for t in tabs: t.goto(PAGE); t.wait_for_timeout(200); t.evaluate('pp.setReviewing(true)')
+    S = [lambda q, t=t: t.locator('[data-playpin]').locator(q) for t in tabs]
+    add(tabs[0], S[0], tabs[0].locator('#game').bounding_box(), 100, 100, 'one'); tabs[1].wait_for_timeout(150)
+    S[0]('.open').click(); S[0]('.row').first.click()
+    S[1]('.open').click(); S[1]('.del').first.click(); tabs[0].wait_for_timeout(150)
+    S[0]('textarea').fill('edited'); S[0]('textarea').press('Enter'); tabs[0].wait_for_timeout(100)
+    msg = S[0]('.toast').inner_text() if S[0]('.toast').is_visible() else ''
+    check('the user is told when the pin was deleted in another tab', 'deleted' in msg.lower())
+    b.close()
+
+    # Invalid pins inside saved undo steps.
+    bad = "localStorage.setItem('playpin:test', JSON.stringify({format: 1, next: 3, pins: [{nr: 1, x: 1, y: 1, text: 'a'}], history: [{type: 'clear', pins: [null, {nr: 'x'}, {nr: 2, x: 5, y: 5, text: 'ok', color: 7}], next: 3}, {type: 'edit', nr: 1, text: {}}, {type: 'delete', index: 0, pin: {nr: 4, x: 1, y: 1, color: 'red'}}]}))"
+    b, page, errs, warns, s, box = start(p, bad); page.evaluate('pp.setReviewing(true)')
+    for _ in range(3): s('.undo').click(); page.wait_for_timeout(50)
+    page.wait_for_timeout(200)
+    pins = page.evaluate('pp.pins')
+    try: text = page.evaluate('pp.text()')
+    except Exception as e: text = '[object Object]'; errs.append('text(): ' + str(e).splitlines()[0])
+    check('bad pins in undo history are not restored and break nothing', errs == [] and all(x and isinstance(x.get('nr'), int) for x in pins) and '[object Object]' not in text)
+    b.close()
+
+    # The storage warning must stay visible, not be replaced at once by another message.
+    b, page, errs, warns, s, box = start(p, "localStorage.setItem('playpin:test', JSON.stringify({format: 1, next: 2, history: [], pins: [{nr: 1, x: 1, y: 1, text: 'a'}]})); Storage.prototype.setItem = () => { throw new Error('full') }")
+    page.evaluate('pp.setReviewing(true)'); s('.open').click(); s('.del').first.click(); page.wait_for_timeout(100)
+    seen = s('.toast').inner_text() if s('.toast').is_visible() else ''
+    page.wait_for_timeout(6500); later = s('.toast').inner_text() if s('.toast').is_visible() else ''
+    check('the storage warning is shown even when another message comes at the same time', 'not being saved' in seen or 'not being saved' in later)
+    b.close()
+
+    # A getScene that throws.
+    b, page, errs, warns, s, box = start(p)
+    page.evaluate("pp.destroy(); window.pp = Playpin.init({ canvas: c, id: 'sc', getScene: () => { throw new Error('no scene') } }); pp.setReviewing(true)"); page.wait_for_timeout(300)
+    page.mouse.click(box['x'] + 100, box['y'] + 100); opened = s('.sheet').is_visible()
+    check('a getScene that throws is reported once and pins can still be placed', len(errs) == 0 and opened and sum('getScene' in w for w in warns) == 1)
+    b.close()
+
+    # Two tabs that save right after each other.
+    b = p.chromium.launch(); ctx = b.new_context(viewport={'width': 1024, 'height': 800})
+    tabs = [ctx.new_page(), ctx.new_page()]
+    for t in tabs: t.goto(PAGE); t.wait_for_timeout(200); t.evaluate('pp.setReviewing(true)')
+    for i, t in enumerate(tabs):
+        bx = t.locator('#game').bounding_box(); t.mouse.click(bx['x'] + 100 + 50 * i, bx['y'] + 100); t.locator('[data-playpin]').locator('textarea').fill('tab %d' % (i + 1))
+    # Both notes are open at once, and saved 100 ms apart.
+    for t in tabs: t.evaluate("document.querySelector('[data-playpin]').shadowRoot.querySelector('.sheet').requestSubmit()"); t.wait_for_timeout(100)
+    tabs[0].wait_for_timeout(200)
+    stored = json.loads(tabs[0].evaluate("localStorage.getItem('playpin:test')"))['pins']
+    check('two tabs saving right after each other keep both pins', len(stored) == 2)
+    b.close()
+    # Async copy and share that finish after destroy().
+    b, page, errs, warns, s, box = start(p, "navigator.clipboard.writeText = () => new Promise(r => setTimeout(r, 100));")
+    page.evaluate('pp.setReviewing(true)'); add(page, s, box, 100, 100, 'x'); page.evaluate('pp.setReviewing(true)'); s('.open').click()
+    page.evaluate("document.querySelector('[data-playpin]').shadowRoot.querySelector('.copy').click(); pp.destroy()"); page.wait_for_timeout(300)
+    check('copy that finishes after destroy() gives no error', errs == [])
+    b.close()
+    b = p.chromium.launch(); ctx = b.new_context(viewport={'width': 1024, 'height': 800}, has_touch=True, is_mobile=True)
+    ctx.add_init_script("navigator.canShare = () => true; navigator.share = () => new Promise((_, no) => setTimeout(() => no(new Error('failed')), 100));")
+    b, page, errs, warns, s, box = start(p, ctx=ctx)
+    page.evaluate('pp.setReviewing(true)'); page.touchscreen.tap(box['x'] + 100, box['y'] + 100); s('textarea').fill('x'); s('.primary').click(); s('.open').click()
+    page.evaluate("document.querySelector('[data-playpin]').shadowRoot.querySelector('.export').click(); pp.destroy()"); page.wait_for_timeout(300)
+    check('share that fails after destroy() gives no error', errs == [])
+    b.close()
+
+    # A failed init followed by a new init().
+    b, page, errs, warns, s, box = start(p)
+    r = page.evaluate("""() => { pp.destroy(); const real = ShadowRoot.prototype; let first = '';
+      const orig = Element.prototype.attachShadow; Element.prototype.attachShadow = function () { throw new Error('blocked') };
+      try { Playpin.init({ canvas: c, id: 'f' }) } catch (e) { first = e.message }
+      Element.prototype.attachShadow = orig;
+      try { window.pp = Playpin.init({ canvas: c, id: 'f' }); return [first, 'ok'] } catch (e) { return [first, e.message] } }""")
+    check('a new init() works after a failed one', r[1] == 'ok')
+    b.close()
+
+    # The note's place after a drag, a rotation and a phone keyboard.
+    b = p.chromium.launch(); ctx = b.new_context(viewport={'width': 640, 'height': 480}); page = ctx.new_page(); page.goto(PAGE); page.wait_for_timeout(200)
+    page.evaluate("document.body.style.margin = 0; c.style.cssText = 'width: 640px; height: 480px; margin: 0'; pp.setReviewing(true)")
+    s = lambda q: page.locator('[data-playpin]').locator(q)
+    covered = lambda y: (lambda r: r['y'] - 30 <= y <= r['y'] + r['height'] + 30)(s('.sheet').bounding_box())
+    page.mouse.move(320, 120); page.mouse.down(); page.mouse.move(320, 300, steps=5); page.mouse.move(320, 400, steps=5); page.mouse.up()
+    pin_y = 120 + (400 - 120)
+    check('a pin dragged under the note is not covered', not covered(pin_y))
+    page.keyboard.press('Escape')
+    page.mouse.click(320, 250); before = s('.sheet').bounding_box()
+    page.set_viewport_size({'width': 640, 'height': 330}); page.wait_for_timeout(100)
+    check('after the window gets shorter (rotation or keyboard), the pin is not covered', not covered(250))
+    b.close()
+
+    # Reduced motion and blinking pins.
+    b = p.chromium.launch(); page = b.new_page(viewport={'width': 1024, 'height': 800}, reduced_motion='reduce'); page.goto(PAGE); page.wait_for_timeout(200)
+    s = lambda q: page.locator('[data-playpin]').locator(q); box = page.locator('#game').bounding_box()
+    page.evaluate('pp.setReviewing(true)'); add(page, s, box, 100, 100, 'x'); page.evaluate('pp.setReviewing(true)'); s('.open').click(); s('.row').first.click()
+    ink = "(() => { const c = document.querySelector('[data-playpin]').shadowRoot.querySelector('canvas'); const d = c.getContext('2d').getImageData(0, 0, c.width, c.height).data; let n = 0; for (let i = 3; i < d.length; i += 4) n += d[i] > 0; return n; })()"
+    samples = []
+    for _ in range(12): samples.append(page.evaluate(ink)); page.wait_for_timeout(110)
+    check('with reduced motion the pin does not blink', min(samples) > 0)
+    b.close()
+
+print('\n%d failed' % len(fails))
+sys.exit(1 if fails else 0)

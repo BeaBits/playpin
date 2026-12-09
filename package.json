@@ -1,0 +1,20 @@
+{
+  "name": "playpin",
+  "version": "1.0.0",
+  "description": "Pin bugs right where they live. A tiny, zero-dependency review tool for web games: drop pins in your game world, add notes, export the list.",
+  "keywords": ["game", "gamedev", "review", "bug-report", "playtest", "qa", "canvas", "pins"],
+  "homepage": "https://beabits.github.io/playpin/demo/",
+  "bugs": "https://github.com/BeaBits/playpin/issues",
+  "repository": { "type": "git", "url": "git+https://github.com/BeaBits/playpin.git" },
+  "license": "MIT",
+  "author": "Bea Jakobsson",
+  "main": "playpin.js",
+  "browser": "playpin.min.js",
+  "unpkg": "playpin.min.js",
+  "jsdelivr": "playpin.min.js",
+  "files": ["playpin.js", "playpin.min.js"],
+  "scripts": {
+    "build": "npx esbuild@0.28 playpin.js --minify --legal-comments=inline --outfile=playpin.min.js",
+    "test": "python3 test/run.py"
+  }
+}

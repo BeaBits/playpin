@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Playpin test</title>
+<style>body{margin:0;background:#222} canvas{display:block;margin:20px auto;width:640px;height:480px;image-rendering:pixelated} button{all:unset;color:red}</style>
+</head>
+<body>
+<canvas id="game" width="320" height="240"></canvas>
+<script>
+  window.camera = { x: 100, y: 50, zoom: 2 };
+  window.gameClicks = 0;
+  window.gameKeys = 0;
+  const c = document.getElementById('game');
+  c.addEventListener('pointerdown', () => window.gameClicks++);
+  window.addEventListener('keydown', (e) => { window.gameKeys++; if (e.key === ' ') e.preventDefault(); });
+  const g = c.getContext('2d');
+  (function draw() { g.fillStyle = '#6cc24a'; g.fillRect(0, 0, 320, 240); requestAnimationFrame(draw); })();
+</script>
+<script src="../playpin.js"></script>
+<script>
+  window.pp = Playpin.init({ canvas: c, id: 'test', getCamera: () => window.camera, getScene: () => 'forest' });
+</script>
+</body>
+</html>
