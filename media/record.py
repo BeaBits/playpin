@@ -17,13 +17,14 @@ addEventListener('pointerdown', (e) => {
   setTimeout(() => r.remove(), 600);
 }, true);
 """
-# Only the game and Playpin: the page's text is hidden for the recording.
-CLEAN = "main > :not(#game) { display: none !important } main { padding: 16px !important; max-width: 672px !important } body { overflow: hidden }"
+# Only the game and Playpin: the page's text is hidden for the recording. A phone-sized
+# window at double density, so pins and the bar keep the same size next to the game as on a phone.
+CLEAN = "main > :not(#game) { display: none !important } main { padding: 16px !important; max-width: 400px !important } body { overflow: hidden }"
 
 frames = []
 with sync_playwright() as p:
     b = p.chromium.launch()
-    ctx = b.new_context(viewport={'width': 672, 'height': 740})
+    ctx = b.new_context(viewport={'width': 400, 'height': 560}, device_scale_factor=2)
     ctx.add_init_script(RING)
     page = ctx.new_page()
     page.goto((ROOT / 'demo' / 'index.html').as_uri())
