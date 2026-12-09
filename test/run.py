@@ -55,7 +55,7 @@ with sync_playwright() as p:
         page.wait_for_timeout(200)
         s = lambda sel: page.locator('[data-playpin]').locator(sel)
 
-        s('.fab').click()
+        s('.switch').click()
         box = page.locator('#game').bounding_box()
         # click 40% / 50% into the canvas: game px (128,120) -> world (100+64, 50+60)
         tap = page.touchscreen.tap if name == 'mobile' else page.mouse.click
@@ -118,7 +118,7 @@ with sync_playwright() as p:
         s('.open').click()
         s('.clear').click()
         page.reload(); page.wait_for_timeout(200)
-        s('.fab').click()
+        s('.switch').click()
         s('.undo').click()
         check(name + ': undo works after clear and reload', page.evaluate('pp.pins.length') == 1)
         s('.open').click()
@@ -156,8 +156,10 @@ with sync_playwright() as p:
         check(name + ': list opens', s('ol').is_visible())
         s('.open').click()
         check(name + ': list closes', not s('ol').is_visible())
+        before = s('.switch').bounding_box()
         s('.switch').click()
-        check(name + ': switch off shows only the round button', s('.fab').is_visible() and not s('.bar').is_visible())
+        after = s('.switch').bounding_box()
+        check(name + ': switch off keeps the bar, the switch stays in place and turns off', s('.bar').is_visible() and before == after and s('.switch').get_attribute('aria-checked') == 'false')
 
         # A long session: 2000 pins load, draw and list without errors.
         page.evaluate("localStorage.setItem('playpin:test', JSON.stringify({format: 1, next: 2001, history: [], pins: Array.from({length: 2000}, (_, i) => ({nr: i + 1, scene: 'forest', x: 100 + i % 160, y: 50 + i % 120, color: '#e23fc8', text: 'note ' + (i + 1)}))}))")
@@ -166,11 +168,11 @@ with sync_playwright() as p:
         s('.open').click()
         check(name + ': 2000 pins load and list', s('li').count() == 2000 and s('.badge').inner_text() == '2000')
         if name == 'desktop':
-            # Keyboard: the round button, the switch, the list and Escape.
+            # Keyboard: the switch, the list and Escape.
             page.evaluate('pp.setReviewing(false)')
             active = lambda: page.evaluate("document.querySelector('[data-playpin]').shadowRoot.activeElement?.className || ''")
-            s('.fab').focus(); page.keyboard.press('Enter')
-            check('desktop: Enter on the round button starts reviewing, focus on the switch', page.evaluate('pp.pins.length') >= 0 and 'switch' in active() and s('.bar').is_visible())
+            s('.switch').focus(); page.keyboard.press('Enter')
+            check('desktop: Enter on the switch starts reviewing, focus stays on the switch', s('.switch').get_attribute('aria-checked') == 'true' and 'switch' in active())
             for _ in range(4):
                 if 'open' in active(): break
                 page.keyboard.press('Tab')
@@ -181,7 +183,7 @@ with sync_playwright() as p:
             check('desktop: Escape closes the list and returns focus', not s('ol').is_visible() and 'open' in active())
             check('desktop: color button names the color', s('.dot').get_attribute('aria-label').startswith('Pin color: '))
             s('.switch').focus(); page.keyboard.press('Space')
-            check('desktop: switching off moves focus to the round button', 'fab' in active())
+            check('desktop: Space switches off, keyboard focus stays on the switch', s('.switch').get_attribute('aria-checked') == 'false' and 'switch' in active())
         check(name + ': no network requests', requests == [])
         check(name + ': no JS errors', errors == [])
         browser.close()
@@ -298,7 +300,7 @@ with sync_playwright() as p:
     browser.close()
 
     # The note never covers its pin, destroy() right after opening a note,
-    # a getCamera that throws, and the round button's tooltip.
+    # a getCamera that throws, and the switch's tooltip.
     browser = p.chromium.launch(); page = browser.new_page(viewport={'width': 640, 'height': 480})
     errors, warnings = [], []
     page.on('pageerror', lambda e: errors.append(str(e)))
@@ -306,7 +308,7 @@ with sync_playwright() as p:
     page.goto(PAGE); page.wait_for_timeout(200)
     page.evaluate("document.body.style.margin = 0; c.style.cssText = 'width: 640px; height: 480px; margin: 0'")
     s = lambda sel: page.locator('[data-playpin]').locator(sel)
-    check('the round button says what it does', s('.fab').get_attribute('title') == 'Start reviewing (F2)')
+    check('the switch says what it does', s('.switch').get_attribute('title') == 'Review mode (F2)')
     page.evaluate('pp.setReviewing(true)')
     for y in (395, 60):
         page.mouse.click(320, y); page.wait_for_timeout(50)
@@ -389,7 +391,7 @@ with sync_playwright() as p:
     page.goto((ROOT / 'demo' / 'index.html').as_uri()); page.wait_for_timeout(300)
     page.keyboard.down('ArrowRight'); page.wait_for_timeout(1200); page.keyboard.up('ArrowRight')
     cam = page.evaluate('camera'); s = lambda sel: page.locator('[data-playpin]').locator(sel)
-    s('.fab').click(); box = page.locator('#game').bounding_box()
+    s('.switch').click(); box = page.locator('#game').bounding_box()
     page.mouse.click(box['x'] + box['width'] / 2, box['y'] + box['height'] / 2)
     s('textarea').fill('floating rock'); s('textarea').press('Enter')
     stored = page.evaluate("JSON.parse(localStorage.getItem('playpin:playpin-demo')).pins[0]")
@@ -429,7 +431,7 @@ with sync_playwright() as p:
     page.on('pageerror', lambda e: errors.append(str(e)))
     page.goto('http://strict.test/page.html'); page.wait_for_timeout(300)
     s = lambda sel: page.locator('[data-playpin]').locator(sel)
-    s('.fab').click()
+    s('.switch').click()
     check('strict CSP: Playpin is styled', s('.bar').evaluate('e => getComputedStyle(e).borderRadius') == '999px')
     box = page.locator('#game').bounding_box()
     page.mouse.click(box['x'] + 100, box['y'] + 100)
@@ -550,6 +552,41 @@ with sync_playwright() as p:
     samples = []
     for _ in range(12): samples.append(page.evaluate(ink)); page.wait_for_timeout(110)
     check('with reduced motion the pin does not blink', min(samples) > 0)
+    b.close()
+
+    # The switch on phones and in landscape: the label shows from 340 px, the bar stays on
+    # screen and in place, pink when on and grey when off, and the game gets its input back
+    # at once when review mode is switched off.
+    demo = (ROOT / 'demo' / 'index.html').as_uri()
+    track = "e => getComputedStyle(e.querySelector('.track')).backgroundColor"
+    for w, h in [(320, 568), (360, 740), (375, 667), (390, 844), (412, 915), (568, 320), (667, 375), (844, 390), (915, 412)]:
+        b = p.chromium.launch(); ctx = b.new_context(viewport={'width': w, 'height': h}, device_scale_factor=3, is_mobile=True, has_touch=True)
+        page = ctx.new_page(); errors = []; page.on('pageerror', lambda e: errors.append(str(e)))
+        page.goto(demo); page.locator('#game').scroll_into_view_if_needed(); page.wait_for_timeout(300)
+        s = lambda q: page.locator('[data-playpin]').locator(q); size = '%dx%d' % (w, h)
+        name_shown = s('.switch .name').evaluate("e => getComputedStyle(e).position") != 'absolute'
+        check(size + ': "Review mode" is shown' + (' (hidden below 340 px, still named for screen readers)' if w < 340 else ''), name_shown == (w >= 340) and s('.switch').inner_text().strip() == 'Review mode')
+        off = s('.switch').bounding_box(); bar = s('.bar').bounding_box()
+        check(size + ': the bar is visible and fits on screen', s('.bar').is_visible() and bar['x'] >= 0 and bar['x'] + bar['width'] <= w and bar['y'] >= 0 and bar['y'] + bar['height'] <= h)
+        check(size + ': grey when off', s('.switch').evaluate(track) == 'rgb(58, 58, 68)')
+        s('.switch').tap(); page.wait_for_timeout(250)
+        on = s('.switch').bounding_box()
+        check(size + ': pink when on, same place and size', s('.switch').evaluate(track) == 'rgb(226, 63, 200)' and on == off and s('.bar').is_visible())
+        s('.switch').tap(); page.wait_for_timeout(250)
+        check(size + ': off again, bar and switch stay put', s('.switch').get_attribute('aria-checked') == 'false' and s('.switch').bounding_box() == off and s('.bar').is_visible())
+        game = page.locator('#game').bounding_box(); before = page.evaluate('JSON.stringify(camera)')
+        page.touchscreen.tap(game['x'] + game['width'] * 0.15, max(game['y'], 0) + 40); page.wait_for_timeout(700)
+        check(size + ': after switching off, a tap in the game moves the player at once', page.evaluate('JSON.stringify(camera)') != before)
+        check(size + ': no JS errors', errors == [])
+        b.close()
+
+    # Desktop: after the switch is clicked off, the arrow keys reach the game at once.
+    b = p.chromium.launch(); page = b.new_page(viewport={'width': 1024, 'height': 800}); page.goto(demo); page.wait_for_timeout(300)
+    s = lambda q: page.locator('[data-playpin]').locator(q)
+    s('.switch').click(); s('.switch').click()
+    before = page.evaluate('JSON.stringify(camera)')
+    page.keyboard.down('ArrowLeft'); page.wait_for_timeout(600); page.keyboard.up('ArrowLeft')
+    check('desktop: after clicking the switch off, the arrow keys move the player at once', s('.switch').get_attribute('aria-checked') == 'false' and page.evaluate('JSON.stringify(camera)') != before)
     b.close()
 
 print('\n%d failed' % len(fails))

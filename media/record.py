@@ -53,7 +53,7 @@ with sync_playwright() as p:
 
     snap(0.8)
     hold('ArrowRight', 0.9)
-    tap(*center('.fab'), 0.6)
+    tap(*center('.switch'), 0.6)
     tap(*world(340, 362), 0.7)                    # the floating rock
     write('Rock floats above its shadow')
     snap(0.3); tap(*center('.primary'), 0.6)
@@ -66,6 +66,9 @@ with sync_playwright() as p:
     snap(0.3); tap(*center('.primary'), 0.6)
     tap(*center('.open'), 1.0)
     tap(*center('.copy'), 2.2)
+    tap(*center('.switch'), 0.6)                  # off again: the bar stays, the player walks on
+    hold('ArrowLeft', 0.9)
+    snap(0.6)
     b.close()
 
 # Write the frames with the time each one was on screen, then build the GIF with its own palette.

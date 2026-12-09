@@ -12,16 +12,14 @@
 
   // --accent is Playpin's magenta. --strong is a deeper magenta behind white text, for contrast.
   const CSS = `
-:host { all: initial; --accent: #e23fc8; --strong: #c42aa9; --edge: #f3a6e3; }
+:host { all: initial; --accent: #e23fc8; --strong: #c42aa9; }
 * { box-sizing: border-box; font: 14px/1.4 system-ui, -apple-system, 'Segoe UI', sans-serif; }
 canvas { position: fixed; pointer-events: none; z-index: 2147483000; }
-.fab, .bar, .card, .sheet, .toast { position: fixed; z-index: 2147483001; background: #16161a; color: #f4f4f8; box-shadow: 0 6px 20px #0007; }
+.bar, .card, .sheet, .toast { position: fixed; z-index: 2147483001; background: #16161a; color: #f4f4f8; box-shadow: 0 6px 20px #0007; }
 button { color: inherit; background: none; border: 0; padding: 0; cursor: pointer; display: grid; place-items: center; }
 button:disabled { opacity: .35; cursor: default; }
 :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 svg { width: 22px; height: 22px; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
-.fab { width: 52px; height: 52px; border-radius: 50%; }
-.fab svg { width: 26px; height: 30px; stroke: none; }
 .bar { display: flex; align-items: center; gap: 4px; padding: 4px 6px 4px 14px; border-radius: 999px; }
 .switch { display: flex; align-items: center; gap: 10px; padding: 0 8px 0 0; min-height: 44px; }
 .track { width: 44px; height: 26px; border-radius: 13px; background: #3a3a44; position: relative; transition: background .2s; }
@@ -57,9 +55,8 @@ textarea { width: 100%; min-height: 64px; resize: vertical; font-size: 15px; bac
 .actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 10px; }
 .primary { background: var(--strong); color: #fff; }
 .toast { left: 50%; top: 16px; transform: translateX(-50%); max-width: calc(100vw - 24px); display: flex; align-items: center; gap: 10px; padding: 4px 4px 4px 16px; min-height: 52px; border-radius: 26px; z-index: 2147483003; }
-.pK { fill: #f4f4f8; } .pL { fill: var(--edge); } .pA { fill: var(--accent); }
 .sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
-@media (max-width: 380px) { .switch .name { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); } }
+@media (max-width: 339px) { .switch .name { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); } }
 @media (prefers-reduced-motion: reduce) { * { transition: none !important; } }
 [hidden] { display: none !important; }`;
 
@@ -70,16 +67,9 @@ textarea { width: 100%; min-height: 64px; resize: vertical; font-size: 15px; bac
   };
   const icon = (name) => '<svg viewBox="0 0 24 24" aria-hidden="true">' + ICONS[name] + '</svg>';
 
-  // The pennant as SVG rects, for the round button. The game itself gets canvas sprites.
-  const PENNANT_SVG = '<svg viewBox="0 0 7 12" shape-rendering="crispEdges" aria-hidden="true">' +
-    PENNANT.map((row, y) => [...row].map((ch, x) => ch === '.' ? '' :
-      '<rect x="' + x + '" y="' + y + '" width="1" height="1" class="p' + ch + '"/>').join('')).join('') +
-    '</svg>';
-
   const HTML = `<canvas aria-hidden="true"></canvas>
-<button class="fab" aria-label="Start reviewing">${PENNANT_SVG}</button>
-<div class="bar" role="toolbar" aria-label="Playpin" hidden>
-  <button class="switch" role="switch" aria-checked="true"><span class="name">Review mode</span><span class="track"></span></button>
+<div class="bar" role="toolbar" aria-label="Playpin">
+  <button class="switch" role="switch" aria-checked="false"><span class="name">Review mode</span><span class="track"></span></button>
   <button class="icon dot" aria-expanded="false"><span></span></button>
   <button class="icon undo" aria-label="Undo" title="Undo">${icon('undo')}</button>
   <button class="icon open" aria-label="Show list" aria-expanded="false">${icon('list')}<span class="badge"></span></button>
@@ -177,8 +167,7 @@ textarea { width: 100%; min-height: 64px; resize: vertical; font-size: 15px; bac
     } catch (e) { /* use the default */ }
     setColor(start);
 
-    $('.fab').title = 'Start reviewing (' + opts.key + ')';
-    $('.fab').onclick = () => setReviewing(true);
+    $('.switch').title = 'Review mode (' + opts.key + ')';
     $('.switch').onclick = () => setReviewing(!reviewing);
     $('.dot').onclick = () => openOnly($('.swatches').hidden ? 'swatches' : null);
     $('.open').onclick = () => openOnly($('.list').hidden ? 'list' : null);
@@ -316,17 +305,18 @@ textarea { width: 100%; min-height: 64px; resize: vertical; font-size: 15px; bac
     render();
   }
 
-  // Off: only the round button. On: the bar.
+  // The bar stays in place, on and off. Only the switch changes.
   function setReviewing(on) {
-    // Keyboard users keep their place: focus moves between the round button and the switch.
-    const focused = root.activeElement === $('.fab') || $('.bar').contains(root.activeElement);
     reviewing = on;
     $('.switch').setAttribute('aria-checked', String(on));
-    $('.bar').hidden = !on;
-    $('.fab').hidden = on;
-    if (!on) { openOnly(null); closeSheet(); }
+    if (!on) {
+      openOnly(null);
+      closeSheet();
+      // After a click or tap the game gets its keys back at once. Keyboard focus stays put.
+      const focused = root.activeElement;
+      if (focused && !focused.matches(':focus-visible')) focused.blur();
+    }
     render();
-    if (focused) $(on ? '.switch' : '.fab').focus();
   }
 
   // getCamera returns the world position shown at the game canvas's top left corner, in the
@@ -700,13 +690,9 @@ textarea { width: 100%; min-height: 64px; resize: vertical; font-size: 15px; bac
   }
 
   // The bar sits below the game when there is room, otherwise inside its lower edge.
-  // The round button sits in the game's lower right corner. Everything stays on screen.
+  // Everything stays on screen.
   function place(rect) {
     const clampX = (x, width) => Math.max(8, Math.min(x, innerWidth - width - 8));
-    const fab = $('.fab');
-    fab.style.left = clampX(rect.right - 64, 52) + 'px';
-    fab.style.top = Math.max(8, Math.min(rect.bottom, innerHeight) - 64) + 'px';
-
     const bar = $('.bar');
     const below = innerHeight - rect.bottom;
     const docked = below >= bar.offsetHeight + 20;

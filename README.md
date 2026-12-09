@@ -2,7 +2,7 @@
 
 Pin bugs right where they live.
 
-![Placing pins in the demo: a note on a floating rock, the camera moves, a second pin in turquoise, then the list is copied](media/demo.gif)
+![Placing pins in the demo: a note on a floating rock, the camera moves, a second pin in turquoise, then the list is copied and Review mode is switched off](media/demo.gif)
 
 Playpin is a small review tool for web games. Turn on review mode, click anywhere in your game world, and leave a note. Each pin stays at its position in the world, also when the camera moves. Copy or download the list when you are done.
 
@@ -39,7 +39,7 @@ It is also on npm: `npm install playpin`. `playpin.js` is the same code, readabl
 </script>
 ```
 
-Press the round button, or F2, to start reviewing. Leave Playpin out of the build you ship to players.
+Turn on Review mode with the switch, or F2, to start reviewing. Turn it off to play again; the bar stays where it is. Leave Playpin out of the build you ship to players.
 
 The list you copy or download is plain text, one line per pin:
 
