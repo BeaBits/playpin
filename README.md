@@ -6,8 +6,6 @@ Pin bugs right where they live.
 
 Playpin is a small review tool for web games. Turn on review mode, click anywhere in your game world, and leave a note. Each pin stays at its position in the world, also when the camera moves. Copy or download the list when you are done.
 
-> **Status:** in development. Not yet released.
-
 **[Try the demo](https://beabits.github.io/playpin/demo/)**: a small meadow with four bugs to find.
 
 ## Features

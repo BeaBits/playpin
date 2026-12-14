@@ -2,7 +2,7 @@
 
 ## 1.0.0
 
-First version. Not yet published as a release or on npm.
+First stable version.
 
 - Pins in world coordinates, with an optional scene name, through `getCamera` and `getScene`.
 - Drag a new pin into place before saving it. Dragging anywhere in the game moves it, so a finger never covers the spot.
