@@ -4,6 +4,30 @@ from playwright.sync_api import sync_playwright
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 PAGE = (ROOT / 'test' / 'page.html').as_uri()
 fails = []
+# The browser engine to test in: chromium (default), firefox or webkit. Checks that need
+# Chromium's DevTools protocol (raw touch points, CPU throttling) run only in Chromium.
+ENGINE = os.environ.get('PLAYPIN_BROWSER', 'chromium')
+CHROMIUM = ENGINE == 'chromium'
+print('engine: %s' % ENGINE)
+def launch(p):
+    b = getattr(p, ENGINE).launch()
+    if ENGINE == 'firefox':  # Firefox has no mobile emulation, only touch and screen size
+        plain = lambda kw: {k: v for k, v in kw.items() if k != 'is_mobile'}
+        new_context, new_page = b.new_context, b.new_page
+        b.new_context = lambda **kw: new_context(**plain(kw))
+        b.new_page = lambda **kw: new_page(**plain(kw))
+    return b
+# WebKit on Linux turns a simulated tap into touch events but not pointer events, which real
+# iPhones do send. There, a tap on the game is stood in for by a mouse click. Touch itself is
+# covered in Chromium and by hand on real phones.
+def tap_at(page, x, y):
+    if ENGINE == 'webkit': page.mouse.click(x, y)
+    else: page.touchscreen.tap(x, y)
+# In WebKit's iPhone emulation, a tap on a fixed element can hit the page behind it, so
+# buttons are pressed with a click there.
+def press(loc):
+    if ENGINE == 'webkit': loc.click()
+    else: loc.tap()
 def check(name, ok):
     print(('ok   ' if ok else 'FAIL ') + name)
     if not ok: fails.append(name)
@@ -42,7 +66,7 @@ else:
 with sync_playwright() as p:
     for name, kw in [('desktop', dict(viewport={'width': 1024, 'height': 800})),
                      ('mobile', dict(**p.devices['iPhone 13']))]:
-        browser = p.chromium.launch()
+        browser = launch(p)
         ctx = browser.new_context(**kw)
         requests = []
         if name == 'mobile':  # headless Chromium has no share menu, so stand in for it
@@ -58,7 +82,7 @@ with sync_playwright() as p:
         s('.switch').click()
         box = page.locator('#game').bounding_box()
         # click 40% / 50% into the canvas: game px (128,120) -> world (100+64, 50+60)
-        tap = page.touchscreen.tap if name == 'mobile' else page.mouse.click
+        tap = (lambda x, y: tap_at(page, x, y)) if name == 'mobile' else page.mouse.click
         tap(box['x'] + box['width'] * 0.4, box['y'] + box['height'] * 0.5)
         page.wait_for_timeout(100)
         check(name + ': note sheet opens', s('.sheet').is_visible())
@@ -67,15 +91,18 @@ with sync_playwright() as p:
         check(name + (': keyboard waits until the note is tapped' if name == 'mobile' else ': note field gets focus'), (focused == 'TEXTAREA') == (name == 'desktop'))
         # Drag before saving: 40 screen px is 10 world px (canvas scale 2, zoom 2).
         sx, sy = box['x'] + box['width'] * 0.4, box['y'] + box['height'] * 0.5
-        if name == 'mobile':
+        if name == 'mobile' and not CHROMIUM:
+            print('skip mobile drag: raw touch points need Chromium')
+        elif name == 'mobile':
             cdp = ctx.new_cdp_session(page)
             for t, dx in [('touchStart', 0), ('touchMove', 20), ('touchMove', 40), ('touchEnd', 40)]:
                 cdp.send('Input.dispatchTouchEvent', {'type': t, 'touchPoints': [] if t == 'touchEnd' else [{'x': sx + dx, 'y': sy}]})
         else:
             page.mouse.move(sx, sy); page.mouse.down(); page.mouse.move(sx + 20, sy); page.mouse.move(sx + 40, sy); page.mouse.up()
-        check(name + ': dragging moves the new pin', 'x 174 y 110' in s('label').inner_text())
+        if CHROMIUM or name != 'mobile': check(name + ': dragging moves the new pin', 'x 174 y 110' in s('label').inner_text())
         # Drag it back, so the checks below can use the original spot.
-        if name == 'mobile':
+        if name == 'mobile' and not CHROMIUM: pass
+        elif name == 'mobile':
             for t, dx in [('touchStart', 40), ('touchMove', 0), ('touchEnd', 0)]:
                 cdp.send('Input.dispatchTouchEvent', {'type': t, 'touchPoints': [] if t == 'touchEnd' else [{'x': sx + dx, 'y': sy}]})
         else:
@@ -178,6 +205,8 @@ with sync_playwright() as p:
                 page.keyboard.press('Tab')
             check('desktop: Tab reaches the list button', 'open' in active())
             page.keyboard.press('Enter'); page.keyboard.press('Tab')
+            # Firefox makes a scrolling list a tab stop of its own, before its rows.
+            if ENGINE == 'firefox' and active() == '': page.keyboard.press('Tab')
             check('desktop: list rows are reachable by keyboard', 'row' in active())
             page.keyboard.press('Escape')
             check('desktop: Escape closes the list and returns focus', not s('ol').is_visible() and 'open' in active())
@@ -191,7 +220,7 @@ with sync_playwright() as p:
     # Notes and undo while a note is open, toasts, editing, input reaching the game, showPins,
     # destroy(), redrawing, contrast and button sizes.
     def fresh(extra_ctx=None, init_script=None, viewport=(1024, 800)):
-        browser = p.chromium.launch()
+        browser = launch(p)
         ctx = browser.new_context(viewport={'width': viewport[0], 'height': viewport[1]}, **(extra_ctx or {}))
         if init_script: ctx.add_init_script(init_script)
         page = ctx.new_page()
@@ -270,7 +299,7 @@ with sync_playwright() as p:
     browser.close()
 
     # Two tabs with the same game share one list instead of overwriting each other.
-    browser = p.chromium.launch(); ctx = browser.new_context(viewport={'width': 1024, 'height': 800})
+    browser = launch(p); ctx = browser.new_context(viewport={'width': 1024, 'height': 800})
     tabs = [ctx.new_page(), ctx.new_page()]
     for t in tabs: t.goto(PAGE); t.wait_for_timeout(200); t.evaluate('pp.setReviewing(true)')
     for i, t in enumerate(tabs):
@@ -287,7 +316,7 @@ with sync_playwright() as p:
     browser.close()
 
     # Line breaks, the game's own text fields, bad colors in storage.
-    bad = "localStorage.setItem('playpin:color', 'url(x)'); localStorage.setItem('playpin:test', JSON.stringify({format: 1, next: 2, history: [], pins: [{nr: 1, x: 1, y: 2, text: 'ok', color: 5}]}))"
+    bad = "localStorage.setItem('playpin-color', 'url(x)'); localStorage.setItem('playpin:test', JSON.stringify({format: 1, next: 2, history: [], pins: [{nr: 1, x: 1, y: 2, text: 'ok', color: 5}]}))"
     browser, page, errs, s, box = fresh(init_script=bad)
     check('a bad saved color is not used', s('.dot').get_attribute('aria-label') == 'Pin color: magenta')
     check('a pin with a bad color gets the default', page.evaluate('pp.pins[0].color') == '#e23fc8' and errs == [])
@@ -301,7 +330,7 @@ with sync_playwright() as p:
 
     # The note never covers its pin, destroy() right after opening a note,
     # a getCamera that throws, and the switch's tooltip.
-    browser = p.chromium.launch(); page = browser.new_page(viewport={'width': 640, 'height': 480})
+    browser = launch(p); page = browser.new_page(viewport={'width': 640, 'height': 480})
     errors, warnings = [], []
     page.on('pageerror', lambda e: errors.append(str(e)))
     page.on('console', lambda m: warnings.append(m.text) if m.type == 'warning' else None)
@@ -341,20 +370,22 @@ with sync_playwright() as p:
     browser.close()
 
     # A second finger does not move a pin that the first finger is dragging.
-    browser = p.chromium.launch(); ctx = browser.new_context(**p.devices['iPhone 13']); page = ctx.new_page()
-    page.goto(PAGE); page.wait_for_timeout(200); page.evaluate('pp.setReviewing(true)')
-    s = lambda sel: page.locator('[data-playpin]').locator(sel); box = page.locator('#game').bounding_box()
-    cdp = ctx.new_cdp_session(page); x0, y0 = box['x'] + 100, box['y'] + 100
-    touches = lambda t, pts: cdp.send('Input.dispatchTouchEvent', {'type': t, 'touchPoints': [{'x': x, 'y': y, 'id': i} for i, x, y in pts]})
-    touches('touchStart', [(1, x0, y0)]); first = s('label').inner_text()
-    touches('touchStart', [(1, x0, y0), (2, x0 + 60, y0)]); touches('touchMove', [(1, x0, y0), (2, x0 + 120, y0 + 40)])
-    touches('touchEnd', [])
-    check('a second finger does not move the pin', s('label').inner_text() == first)
-    browser.close()
+    if not CHROMIUM: print('skip second finger: raw touch points need Chromium')
+    else:
+      browser = launch(p); ctx = browser.new_context(**p.devices['iPhone 13']); page = ctx.new_page()
+      page.goto(PAGE); page.wait_for_timeout(200); page.evaluate('pp.setReviewing(true)')
+      s = lambda sel: page.locator('[data-playpin]').locator(sel); box = page.locator('#game').bounding_box()
+      cdp = ctx.new_cdp_session(page); x0, y0 = box['x'] + 100, box['y'] + 100
+      touches = lambda t, pts: cdp.send('Input.dispatchTouchEvent', {'type': t, 'touchPoints': [{'x': x, 'y': y, 'id': i} for i, x, y in pts]})
+      touches('touchStart', [(1, x0, y0)]); first = s('label').inner_text()
+      touches('touchStart', [(1, x0, y0), (2, x0 + 60, y0)]); touches('touchMove', [(1, x0, y0), (2, x0 + 120, y0 + 40)])
+      touches('touchEnd', [])
+      check('a second finger does not move the pin', s('label').inner_text() == first)
+      browser.close()
 
     # Narrow phones and landscape keep every control on screen.
     for w, h in [(320, 568), (844, 390), (1024, 500)]:
-        browser = p.chromium.launch(); page = browser.new_page(viewport={'width': w, 'height': h}, has_touch=True)
+        browser = launch(p); page = browser.new_page(viewport={'width': w, 'height': h}, has_touch=True)
         page.goto(PAGE); page.wait_for_timeout(200)
         page.evaluate("document.getElementById('game').style.cssText = 'width: 100%; height: auto'")
         page.evaluate('pp.setReviewing(true)'); page.wait_for_timeout(50)
@@ -367,24 +398,34 @@ with sync_playwright() as p:
         browser.close()
 
     # With reduced motion, nothing animates.
-    browser = p.chromium.launch(); page = browser.new_page(reduced_motion='reduce')
+    browser = launch(p); page = browser.new_page(reduced_motion='reduce')
     page.goto(PAGE); page.wait_for_timeout(200)
     check('reduced motion turns off transitions', page.locator('[data-playpin]').locator('.track').evaluate('e => getComputedStyle(e).transitionDuration') == '0s')
     browser.close()
 
     # 2000 pins on screen with the camera moving every frame, measured.
     many = "localStorage.setItem('playpin:test', JSON.stringify({format: 1, next: 2001, history: [], pins: Array.from({length: 2000}, (_, i) => ({nr: i + 1, scene: 'forest', x: 100 + (i * 37) % 160, y: 50 + (i * 53) % 120, color: '#1fc8d6', text: 'n'}))}))"
-    for name, cpu in [('desktop', 1), ('phone, CPU 4x slower', 4)]:
-        browser = p.chromium.launch(); ctx = browser.new_context(); ctx.add_init_script(many); page = ctx.new_page()
+    for name, cpu in [('desktop', 1), ('phone, CPU 4x slower', 4)] if CHROMIUM else [('desktop', 1)]:
+        browser = launch(p); ctx = browser.new_context(); ctx.add_init_script(many); page = ctx.new_page()
         if cpu > 1: ctx.new_cdp_session(page).send('Emulation.setCPUThrottlingRate', {'rate': cpu})
         page.goto(PAGE); page.wait_for_timeout(300)
         fps = page.evaluate("new Promise(r => { let n = 0; const t0 = performance.now(); (function f() { n++; camera.x += 0.5; if (performance.now() - t0 < 2000) requestAnimationFrame(f); else r(n / 2); })(); })")
         print('     %s: %.0f frames per second with 2000 pins and a moving camera' % (name, fps))
-        check('%s keeps at least %d fps' % (name, 50 if cpu == 1 else 10), fps >= (50 if cpu == 1 else 10))
+        if CHROMIUM:
+            check('%s keeps at least %d fps' % (name, 50 if cpu == 1 else 10), fps >= (50 if cpu == 1 else 10))
+        else:
+            # Headless Firefox and WebKit on a runner draw in software, and WebKit's rate with
+            # 2000 pins varied from 26 to 48 fps between runs. Chromium's check above is the
+            # performance gate; here the rate is reported next to the same page without Playpin,
+            # and must stay above the floor used for a slowed-down phone in Chromium.
+            page.evaluate('pp.destroy()'); page.wait_for_timeout(300)
+            base = page.evaluate("new Promise(r => { let n = 0; const t0 = performance.now(); (function f() { n++; camera.x += 0.5; if (performance.now() - t0 < 2000) requestAnimationFrame(f); else r(n / 2); })(); })")
+            print('     %s: %.0f frames per second without Playpin' % (name, base))
+            check('%s keeps at least 10 fps' % name, fps >= 10)
         browser.close()
 
     # The demo: loads without errors or network requests, and a pin lands at the world spot under the pointer.
-    browser = p.chromium.launch(); page = browser.new_page(viewport={'width': 760, 'height': 1000})
+    browser = launch(p); page = browser.new_page(viewport={'width': 760, 'height': 1000})
     requests, errors = [], []
     page.on('request', lambda r: requests.append(r.url) if not r.url.startswith('file:') else None)
     page.on('pageerror', lambda e: errors.append(str(e)))
@@ -401,7 +442,7 @@ with sync_playwright() as p:
     browser.close()
 
     # The minified file works on its own: a pin can be placed and listed.
-    browser = p.chromium.launch(); page = browser.new_page(viewport={'width': 800, 'height': 700})
+    browser = launch(p); page = browser.new_page(viewport={'width': 800, 'height': 700})
     errors = []; page.on('pageerror', lambda e: errors.append(str(e)))
     page.set_content('<canvas id="c" width="320" height="240" style="width:640px;height:480px;display:block"></canvas>')
     page.add_script_tag(content=minified.decode())
@@ -412,7 +453,7 @@ with sync_playwright() as p:
 
     # A strict page: no inline styles, and Trusted Types for HTML.
     CSP = "default-src 'none'; script-src 'self'; style-src 'self'; require-trusted-types-for 'script'; trusted-types playpin"
-    browser = p.chromium.launch()
+    browser = launch(p)
     page = browser.new_page()
     def serve(route):
         name = route.request.url.split('/')[-1]
@@ -443,7 +484,7 @@ with sync_playwright() as p:
     browser.close()
 
 def start(p, init=None, vp=(1024, 800), ctx=None):
-    b = p.chromium.launch(); c = ctx or b.new_context(viewport={'width': vp[0], 'height': vp[1]})
+    b = launch(p); c = ctx or b.new_context(viewport={'width': vp[0], 'height': vp[1]})
     if init: c.add_init_script(init)
     page = c.new_page(); errs = []; warns = []
     page.on('pageerror', lambda e: errs.append(str(e))); page.on('console', lambda m: warns.append(m.text) if m.type == 'warning' else None)
@@ -456,7 +497,7 @@ def add(page, s, box, x, y, t):
 # after destroy(), a failed init, the note's place, and reduced motion.
 with sync_playwright() as p:
     # Edit a pin that another tab deletes meanwhile.
-    b = p.chromium.launch(); ctx = b.new_context(viewport={'width': 1024, 'height': 800})
+    b = launch(p); ctx = b.new_context(viewport={'width': 1024, 'height': 800})
     tabs = [ctx.new_page(), ctx.new_page()]
     for t in tabs: t.goto(PAGE); t.wait_for_timeout(200); t.evaluate('pp.setReviewing(true)')
     S = [lambda q, t=t: t.locator('[data-playpin]').locator(q) for t in tabs]
@@ -495,7 +536,7 @@ with sync_playwright() as p:
     b.close()
 
     # Two tabs that save right after each other.
-    b = p.chromium.launch(); ctx = b.new_context(viewport={'width': 1024, 'height': 800})
+    b = launch(p); ctx = b.new_context(viewport={'width': 1024, 'height': 800})
     tabs = [ctx.new_page(), ctx.new_page()]
     for t in tabs: t.goto(PAGE); t.wait_for_timeout(200); t.evaluate('pp.setReviewing(true)')
     for i, t in enumerate(tabs):
@@ -512,10 +553,10 @@ with sync_playwright() as p:
     page.evaluate("document.querySelector('[data-playpin]').shadowRoot.querySelector('.copy').click(); pp.destroy()"); page.wait_for_timeout(300)
     check('copy that finishes after destroy() gives no error', errs == [])
     b.close()
-    b = p.chromium.launch(); ctx = b.new_context(viewport={'width': 1024, 'height': 800}, has_touch=True, is_mobile=True)
+    b = launch(p); ctx = b.new_context(viewport={'width': 1024, 'height': 800}, has_touch=True, is_mobile=True)
     ctx.add_init_script("navigator.canShare = () => true; navigator.share = () => new Promise((_, no) => setTimeout(() => no(new Error('failed')), 100));")
     b, page, errs, warns, s, box = start(p, ctx=ctx)
-    page.evaluate('pp.setReviewing(true)'); page.touchscreen.tap(box['x'] + 100, box['y'] + 100); s('textarea').fill('x'); s('.primary').click(); s('.open').click()
+    page.evaluate('pp.setReviewing(true)'); tap_at(page, box['x'] + 100, box['y'] + 100); s('textarea').fill('x'); s('.primary').click(); s('.open').click()
     page.evaluate("document.querySelector('[data-playpin]').shadowRoot.querySelector('.export').click(); pp.destroy()"); page.wait_for_timeout(300)
     check('share that fails after destroy() gives no error', errs == [])
     b.close()
@@ -531,7 +572,7 @@ with sync_playwright() as p:
     b.close()
 
     # The note's place after a drag, a rotation and a phone keyboard.
-    b = p.chromium.launch(); ctx = b.new_context(viewport={'width': 640, 'height': 480}); page = ctx.new_page(); page.goto(PAGE); page.wait_for_timeout(200)
+    b = launch(p); ctx = b.new_context(viewport={'width': 640, 'height': 480}); page = ctx.new_page(); page.goto(PAGE); page.wait_for_timeout(200)
     page.evaluate("document.body.style.margin = 0; c.style.cssText = 'width: 640px; height: 480px; margin: 0'; pp.setReviewing(true)")
     s = lambda q: page.locator('[data-playpin]').locator(q)
     covered = lambda y: (lambda r: r['y'] - 30 <= y <= r['y'] + r['height'] + 30)(s('.sheet').bounding_box())
@@ -545,7 +586,7 @@ with sync_playwright() as p:
     b.close()
 
     # Reduced motion and blinking pins.
-    b = p.chromium.launch(); page = b.new_page(viewport={'width': 1024, 'height': 800}, reduced_motion='reduce'); page.goto(PAGE); page.wait_for_timeout(200)
+    b = launch(p); page = b.new_page(viewport={'width': 1024, 'height': 800}, reduced_motion='reduce'); page.goto(PAGE); page.wait_for_timeout(200)
     s = lambda q: page.locator('[data-playpin]').locator(q); box = page.locator('#game').bounding_box()
     page.evaluate('pp.setReviewing(true)'); add(page, s, box, 100, 100, 'x'); page.evaluate('pp.setReviewing(true)'); s('.open').click(); s('.row').first.click()
     ink = "(() => { const c = document.querySelector('[data-playpin]').shadowRoot.querySelector('canvas'); const d = c.getContext('2d').getImageData(0, 0, c.width, c.height).data; let n = 0; for (let i = 3; i < d.length; i += 4) n += d[i] > 0; return n; })()"
@@ -554,39 +595,173 @@ with sync_playwright() as p:
     check('with reduced motion the pin does not blink', min(samples) > 0)
     b.close()
 
-    # The switch on phones and in landscape: the label shows from 340 px, the bar stays on
+    # The switch on phones and in landscape: the label shows at every width, the bar stays on
     # screen and in place, pink when on and grey when off, and the game gets its input back
     # at once when review mode is switched off.
     demo = (ROOT / 'demo' / 'index.html').as_uri()
     track = "e => getComputedStyle(e.querySelector('.track')).backgroundColor"
     for w, h in [(320, 568), (360, 740), (375, 667), (390, 844), (412, 915), (568, 320), (667, 375), (844, 390), (915, 412)]:
-        b = p.chromium.launch(); ctx = b.new_context(viewport={'width': w, 'height': h}, device_scale_factor=3, is_mobile=True, has_touch=True)
+        b = launch(p); ctx = b.new_context(viewport={'width': w, 'height': h}, device_scale_factor=3, is_mobile=True, has_touch=True)
         page = ctx.new_page(); errors = []; page.on('pageerror', lambda e: errors.append(str(e)))
         page.goto(demo); page.locator('#game').scroll_into_view_if_needed(); page.wait_for_timeout(300)
         s = lambda q: page.locator('[data-playpin]').locator(q); size = '%dx%d' % (w, h)
-        name_shown = s('.switch .name').evaluate("e => getComputedStyle(e).position") != 'absolute'
-        check(size + ': "Review mode" is shown' + (' (hidden below 340 px, still named for screen readers)' if w < 340 else ''), name_shown == (w >= 340) and s('.switch').inner_text().strip() == 'Review mode')
+        name = s('.switch .name').bounding_box(); sw = s('.switch').bounding_box()
+        check(size + ': "Review mode" is shown in full', s('.switch .name').is_visible() and s('.switch .name').evaluate('e => e.scrollWidth <= e.clientWidth') and name['height'] > 10 and s('.switch').inner_text().strip() == 'Review mode')
+        check(size + ': the switch and the buttons keep 44 px', sw['height'] >= 44 and all(s(q).bounding_box()['width'] >= 44 and s(q).bounding_box()['height'] >= 44 for q in ['.dot', '.undo', '.open']))
+        boxes = [sw] + [s(q).bounding_box() for q in ['.dot', '.undo', '.open']]
+        check(size + ': the controls do not overlap', all(boxes[i]['x'] + boxes[i]['width'] <= boxes[i + 1]['x'] for i in range(3)))
         off = s('.switch').bounding_box(); bar = s('.bar').bounding_box()
         check(size + ': the bar is visible and fits on screen', s('.bar').is_visible() and bar['x'] >= 0 and bar['x'] + bar['width'] <= w and bar['y'] >= 0 and bar['y'] + bar['height'] <= h)
-        check(size + ': grey when off', s('.switch').evaluate(track) == 'rgb(58, 58, 68)')
+        check(size + ': grey when off', s('.switch').evaluate(track) == 'rgb(98, 98, 110)')
         s('.switch').tap(); page.wait_for_timeout(250)
         on = s('.switch').bounding_box()
         check(size + ': pink when on, same place and size', s('.switch').evaluate(track) == 'rgb(226, 63, 200)' and on == off and s('.bar').is_visible())
         s('.switch').tap(); page.wait_for_timeout(250)
         check(size + ': off again, bar and switch stay put', s('.switch').get_attribute('aria-checked') == 'false' and s('.switch').bounding_box() == off and s('.bar').is_visible())
         game = page.locator('#game').bounding_box(); before = page.evaluate('JSON.stringify(camera)')
-        page.touchscreen.tap(game['x'] + game['width'] * 0.15, max(game['y'], 0) + 40); page.wait_for_timeout(700)
+        tap_at(page, game['x'] + game['width'] * 0.15, max(game['y'], 0) + 40); page.wait_for_timeout(700)
         check(size + ': after switching off, a tap in the game moves the player at once', page.evaluate('JSON.stringify(camera)') != before)
         check(size + ': no JS errors', errors == [])
         b.close()
 
     # Desktop: after the switch is clicked off, the arrow keys reach the game at once.
-    b = p.chromium.launch(); page = b.new_page(viewport={'width': 1024, 'height': 800}); page.goto(demo); page.wait_for_timeout(300)
+    b = launch(p); page = b.new_page(viewport={'width': 1024, 'height': 800}); page.goto(demo); page.wait_for_timeout(300)
     s = lambda q: page.locator('[data-playpin]').locator(q)
     s('.switch').click(); s('.switch').click()
     before = page.evaluate('JSON.stringify(camera)')
     page.keyboard.down('ArrowLeft'); page.wait_for_timeout(600); page.keyboard.up('ArrowLeft')
     check('desktop: after clicking the switch off, the arrow keys move the player at once', s('.switch').get_attribute('aria-checked') == 'false' and page.evaluate('JSON.stringify(camera)') != before)
+    b.close()
+
+# The fixes of 14 December: the hint after switching on, the crosshair, the 16 px note field,
+# honest messages from Copy, Share and Download, the track's contrast and the demo's code at 360 px.
+def lum(rgb):
+    c = [v / 255 for v in rgb]
+    c = [v / 12.92 if v <= 0.03928 else ((v + 0.055) / 1.055) ** 2.4 for v in c]
+    return 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]
+def ratio(a, b):
+    la, lb = sorted([lum(a), lum(b)], reverse=True)
+    return (la + 0.05) / (lb + 0.05)
+with sync_playwright() as p:
+    check('the grey track has 3:1 contrast against the bar', ratio((0x62, 0x62, 0x6e), (0x16, 0x16, 0x1a)) >= 3)
+
+    # Hint: a click gets "Click", it goes away by itself, the crosshair comes and goes.
+    b, page, errs, warns, s, box = start(p)
+    s('.switch').click(); page.wait_for_timeout(50)
+    check('hint: a click on the switch says "Click the game to place a pin."', s('.hint').is_visible() and s('.hint').inner_text() == 'Click the game to place a pin.')
+    check('hint: it does not take focus', page.evaluate("document.querySelector('[data-playpin]').shadowRoot.activeElement?.className || ''") != 'hint')
+    check('hint: it is announced to screen readers', s('.hint').get_attribute('role') == 'status')
+    hb = s('.hint').bounding_box(); bb = s('.bar').bounding_box()
+    check('hint: it sits by the bar', abs(hb['y'] + hb['height'] - bb['y']) <= 12 or abs(hb['y'] - (bb['y'] + bb['height'])) <= 12)
+    check('crosshair over the game while reviewing', page.evaluate("getComputedStyle(document.querySelector('#game')).cursor") == 'crosshair')
+    page.wait_for_timeout(4200)
+    check('hint: it goes away by itself', s('.hint').is_hidden())
+    s('.switch').click(); page.wait_for_timeout(50)
+    check('crosshair gone when review mode is off', page.evaluate("getComputedStyle(document.querySelector('#game')).cursor") != 'crosshair')
+    s('.switch').click(); page.wait_for_timeout(50)
+    check('hint: it is not repeated', s('.hint').is_hidden())
+    b.close()
+
+    # Hint: a key gets "Click"; a pin placed through the hint's own spot closes it at once.
+    b, page, errs, warns, s, box = start(p)
+    page.keyboard.press('F2'); page.wait_for_timeout(50)
+    check('hint: F2 says "Click"', s('.hint').inner_text() == 'Click the game to place a pin.')
+    hb = s('.hint').bounding_box()
+    inside = hb['y'] + hb['height'] / 2 > box['y'] and hb['y'] + hb['height'] / 2 < box['y'] + box['height']
+    tx, ty = (hb['x'] + 20, hb['y'] + hb['height'] / 2) if inside else (box['x'] + 100, box['y'] + 100)
+    page.mouse.click(tx, ty); page.wait_for_timeout(50)
+    check('hint: a click goes through it and places a pin', s('.sheet').is_visible())
+    check('hint: it goes away when a pin is placed', s('.hint').is_hidden())
+    s('textarea').fill('x'); s('textarea').press('Enter')
+    page.evaluate('pp.destroy()')
+    check('destroy() gives the game its own cursor back', page.evaluate("document.querySelector('#game').style.cursor") == '')
+    check('hint: no errors', errs == [])
+    b.close()
+
+    # Hint: a tap gets "Tap"; no hint when the scene already has pins.
+    b = launch(p); ctx = b.new_context(**p.devices['iPhone 13']); page = ctx.new_page(); page.goto(PAGE); page.wait_for_timeout(200)
+    s = lambda q: page.locator('[data-playpin]').locator(q)
+    press(s('.switch')); page.wait_for_timeout(50)
+    if ENGINE != 'webkit': check('hint: a tap on the switch says "Tap the game to place a pin."', s('.hint').inner_text() == 'Tap the game to place a pin.')
+    else: print('skip hint after a tap: WebKit sends no pointer events for a simulated tap')
+    check('note field is 16 px, so iPhones do not zoom in', s('textarea').evaluate('e => getComputedStyle(e).fontSize') == '16px')
+    check('buttons do not zoom on a double tap', s('.switch').evaluate('e => getComputedStyle(e).touchAction') == 'manipulation')
+    box = page.locator('#game').bounding_box(); tap_at(page, box['x'] + 60, box['y'] + 60); s('textarea').fill('x'); press(s('.primary'))
+    page.reload(); page.wait_for_timeout(200); press(s('.switch')); page.wait_for_timeout(50)
+    check('hint: not shown when the scene already has pins', s('.hint').is_hidden())
+    b.close()
+
+    # Copy: "Copied" only when the browser confirms it; a message in every other case.
+    for name, init, expect, wait in [
+        ('confirmed by the clipboard', "navigator.clipboard.writeText = () => Promise.resolve();", 'Copied 1 pin', 200),
+        ('a clipboard that never answers', "navigator.clipboard.writeText = () => new Promise(() => {});", 'Copying did not finish. Use Download instead.', 2300),
+        ('a refused clipboard and a refused fallback', "navigator.clipboard.writeText = () => Promise.reject(new Error('no')); document.execCommand = () => false;", 'The browser blocked copying. Use Download instead.', 200),
+    ]:
+        b, page, errs, warns, s, box = start(p, init)
+        page.evaluate('pp.setReviewing(true)'); add(page, s, box, 100, 100, 'x'); s('.open').click()
+        s('.copy').click(); page.wait_for_timeout(wait)
+        msg = s('.toast').inner_text() if s('.toast').is_visible() else ''
+        check('copy, %s: %s' % (name, expect), msg == expect)
+        b.close()
+
+    # Share and download.
+    b = launch(p); ctx = b.new_context(**p.devices['iPhone 13'])
+    ctx.add_init_script("navigator.canShare = () => true; navigator.share = () => Promise.resolve();")
+    page = ctx.new_page(); page.goto(PAGE); page.wait_for_timeout(200); s = lambda q: page.locator('[data-playpin]').locator(q)
+    page.evaluate('pp.setReviewing(true)'); box = page.locator('#game').bounding_box(); tap_at(page, box['x'] + 60, box['y'] + 60); s('textarea').fill('x'); press(s('.primary')); press(s('.open'))
+    press(s('.export')); page.wait_for_timeout(100)
+    check('share: a finished share says "Shared 1 pin"', s('.toast').inner_text() == 'Shared 1 pin')
+    b.close()
+    b, page, errs, warns, s, box = start(p)
+    page.evaluate('pp.setReviewing(true)'); add(page, s, box, 100, 100, 'x'); s('.open').click()
+    with page.expect_download(): s('.export').click()
+    msg = s('.toast').inner_text()
+    check('download: the message does not claim success', msg == 'Download requested. If no file appears, use Copy.')
+    b.close()
+
+    # K-01: a game with id 'color' keeps its pins when the pin color is changed.
+    b, page, errs, warns, s, box = start(p)
+    page.evaluate("pp.destroy(); window.pp = Playpin.init({ canvas: c, id: 'color', getCamera: () => window.camera, getScene: () => 'forest' }); pp.setReviewing(true)")
+    add(page, s, box, 100, 100, 'keep me'); s('.dot').click(); s('.swatches button[aria-label="Yellow"]').click()
+    page.evaluate("pp.destroy(); window.pp = Playpin.init({ canvas: c, id: 'color', getCamera: () => window.camera, getScene: () => 'forest' })")
+    check("a game with id 'color' keeps its pins after a color change", page.evaluate('pp.pins.length') == 1 and page.evaluate("localStorage.getItem('playpin-color')") == '#ffc531')
+    b.close()
+
+    # Messages count the pins in the exported report, also when the list changes before the browser answers.
+    b, page, errs, warns, s, box = start(p, "navigator.clipboard.writeText = () => new Promise(r => setTimeout(r, 300));")
+    page.evaluate('pp.setReviewing(true)'); add(page, s, box, 100, 100, 'x'); s('.open').click()
+    s('.copy').click(); s('li button[aria-label^="Delete"]').click(); page.wait_for_timeout(400)
+    check('copy: the message counts the pins that were copied', s('.toast').inner_text() == 'Copied 1 pin' and page.evaluate('pp.pins.length') == 0)
+    b.close()
+    b = launch(p); ctx = b.new_context(**p.devices['iPhone 13'])
+    ctx.add_init_script("navigator.canShare = () => true; navigator.share = () => new Promise(r => setTimeout(r, 300));")
+    page = ctx.new_page(); page.goto(PAGE); page.wait_for_timeout(200); s = lambda q: page.locator('[data-playpin]').locator(q)
+    page.evaluate('pp.setReviewing(true)'); box = page.locator('#game').bounding_box(); tap_at(page, box['x'] + 60, box['y'] + 60); s('textarea').fill('x'); press(s('.primary')); press(s('.open'))
+    press(s('.export')); press(s('li button[aria-label^="Delete"]')); page.wait_for_timeout(400)
+    check('share: the message counts the pins that were shared', s('.toast').inner_text() == 'Shared 1 pin')
+    b.close()
+
+    # A copy or share that answers after destroy() and a new init() leaves the new Playpin alone.
+    reinit = "pp.destroy(); window.pp = Playpin.init({ canvas: c, id: 'test', getCamera: () => window.camera, getScene: () => 'forest' })"
+    for name, init, wait in [('a copy that finishes', "navigator.clipboard.writeText = () => new Promise(r => setTimeout(r, 300));", 500),
+                             ('a copy that never finishes', "navigator.clipboard.writeText = () => new Promise(() => {});", 2300)]:
+        b, page, errs, warns, s, box = start(p, init)
+        page.evaluate('pp.setReviewing(true)'); add(page, s, box, 100, 100, 'x'); s('.open').click()
+        page.evaluate("document.querySelector('[data-playpin]').shadowRoot.querySelector('.copy').click(); " + reinit); page.wait_for_timeout(wait)
+        check('%s after destroy() and init() shows nothing in the new Playpin' % name, s('.toast').is_hidden() and errs == [])
+        b.close()
+    b = launch(p); ctx = b.new_context(**p.devices['iPhone 13'])
+    ctx.add_init_script("navigator.canShare = () => true; navigator.share = () => new Promise((_, no) => setTimeout(() => no(new Error('failed')), 300));")
+    page = ctx.new_page(); errs = []; page.on('pageerror', lambda e: errs.append(str(e))); downloads = []; page.on('download', lambda d: downloads.append(d))
+    page.goto(PAGE); page.wait_for_timeout(200); s = lambda q: page.locator('[data-playpin]').locator(q)
+    page.evaluate('pp.setReviewing(true)'); box = page.locator('#game').bounding_box(); tap_at(page, box['x'] + 60, box['y'] + 60); s('textarea').fill('x'); press(s('.primary')); press(s('.open'))
+    page.evaluate("document.querySelector('[data-playpin]').shadowRoot.querySelector('.export').click(); " + reinit); page.wait_for_timeout(600)
+    check('a share that fails after destroy() and init() does not download in the new Playpin', downloads == [] and s('.toast').is_hidden() and errs == [])
+    b.close()
+
+    # The demo's code fits a 360 px phone without scrolling sideways.
+    b = launch(p); page = b.new_page(viewport={'width': 360, 'height': 740}, is_mobile=True); page.goto((ROOT / 'demo' / 'index.html').as_uri()); page.wait_for_timeout(200)
+    check('demo: the code fits at 360 px', page.evaluate("[...document.querySelectorAll('pre')].every(e => e.scrollWidth <= e.clientWidth)") and page.evaluate('document.documentElement.scrollWidth <= 360'))
     b.close()
 
 print('\n%d failed' % len(fails))

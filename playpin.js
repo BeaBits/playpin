@@ -5,7 +5,8 @@
   const FORMAT = 1;
   const PIXEL = 2;
   const UNDO_STEPS = 20;
-  const COLOR_KEY = 'playpin:color';
+  // Pins are saved under 'playpin:' + id, so the chosen color has a key that no id can take.
+  const COLOR_KEY = 'playpin-color';
   const HEX = /^#[0-9a-f]{6}$/i;
   const COLORS = [['Magenta', '#e23fc8'], ['Turquoise', '#1fc8d6'], ['Yellow', '#ffc531'], ['Red', '#ef4444'], ['White', '#f4f4f8']];
   const PENNANT = ['K......', 'KKK....', 'KAAKK..', 'KLAAAKK', 'KAAAKK.', 'KAKK...', 'KK.....', 'K......', 'K......', 'K......', 'K......', 'KK.....'];
@@ -15,14 +16,14 @@
 :host { all: initial; --accent: #e23fc8; --strong: #c42aa9; }
 * { box-sizing: border-box; font: 14px/1.4 system-ui, -apple-system, 'Segoe UI', sans-serif; }
 canvas { position: fixed; pointer-events: none; z-index: 2147483000; }
-.bar, .card, .sheet, .toast { position: fixed; z-index: 2147483001; background: #16161a; color: #f4f4f8; box-shadow: 0 6px 20px #0007; }
-button { color: inherit; background: none; border: 0; padding: 0; cursor: pointer; display: grid; place-items: center; }
+.bar, .card, .sheet, .toast, .hint { position: fixed; z-index: 2147483001; background: #16161a; color: #f4f4f8; box-shadow: 0 6px 20px #0007; }
+button { color: inherit; background: none; border: 0; padding: 0; cursor: pointer; display: grid; place-items: center; touch-action: manipulation; }
 button:disabled { opacity: .35; cursor: default; }
 :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 svg { width: 22px; height: 22px; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
 .bar { display: flex; align-items: center; gap: 4px; padding: 4px 6px 4px 14px; border-radius: 999px; }
 .switch { display: flex; align-items: center; gap: 10px; padding: 0 8px 0 0; min-height: 44px; }
-.track { width: 44px; height: 26px; border-radius: 13px; background: #3a3a44; position: relative; transition: background .2s; }
+.track { width: 44px; height: 26px; border-radius: 13px; background: #62626e; position: relative; transition: background .2s; }
 .track::after { content: ''; position: absolute; top: 3px; left: 3px; width: 20px; height: 20px; border-radius: 50%; background: #fff; transition: transform .2s; }
 [aria-checked="true"] .track { background: var(--accent); }
 [aria-checked="true"] .track::after { transform: translateX(18px); }
@@ -51,12 +52,13 @@ li:hover { background: #1f1f26; }
 .sheet.top { top: 14px; bottom: auto; }
 .sheet { left: 50%; bottom: 14px; transform: translateX(-50%); width: min(480px, calc(100vw - 24px)); padding: 14px; border-radius: 16px; z-index: 2147483002; }
 label { display: block; color: #b9b3c2; font-size: 12px; margin-bottom: 8px; }
-textarea { width: 100%; min-height: 64px; resize: vertical; font-size: 15px; background: #0d0d10; color: inherit; border: 1px solid #33333d; border-radius: 10px; padding: 10px; }
+textarea { width: 100%; min-height: 64px; resize: vertical; font-size: 16px; background: #0d0d10; color: inherit; border: 1px solid #33333d; border-radius: 10px; padding: 10px; }
 .actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 10px; }
 .primary { background: var(--strong); color: #fff; }
 .toast { left: 50%; top: 16px; transform: translateX(-50%); max-width: calc(100vw - 24px); display: flex; align-items: center; gap: 10px; padding: 4px 4px 4px 16px; min-height: 52px; border-radius: 26px; z-index: 2147483003; }
+.hint { padding: 10px 16px; border-radius: 999px; pointer-events: none; z-index: 2147483003; }
 .sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
-@media (max-width: 339px) { .switch .name { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); } }
+@media (max-width: 339px) { .bar { padding-left: 8px; } .switch { gap: 6px; padding-right: 4px; } }
 @media (prefers-reduced-motion: reduce) { * { transition: none !important; } }
 [hidden] { display: none !important; }`;
 
@@ -86,12 +88,14 @@ textarea { width: 100%; min-height: 64px; resize: vertical; font-size: 15px; bac
   <div class="actions"><button type="button" class="text-btn cancel">Cancel</button><button class="text-btn primary">Save</button></div>
 </form>
 <div class="toast" role="status" hidden></div>
+<div class="hint" role="status" hidden></div>
 <div class="sr" role="status"></div>`;
 
   // One Playpin per page, so its state lives here. destroy() resets it.
   let opts, game, host, root, ctx, storageKey, color, policy;
   let pins, next, history, reviewing, draft, editing, drag, blink, drop, changes, drawn, placed;
-  let toastTimer, focusTimer, raf, keep, warned, warnPending, listeners, failed, lastCamera, lastScene;
+  let toastTimer, focusTimer, hintTimer, raf, keep, warned, warnPending, listeners, failed, lastCamera, lastScene;
+  let hinted, input, cursor;
   const sprites = new Map();
   const $ = (s) => root.querySelector(s);
   const coarse = matchMedia('(pointer: coarse)');
@@ -105,7 +109,7 @@ textarea { width: 100%; min-height: 64px; resize: vertical; font-size: 15px; bac
     reviewing = false; draft = editing = drag = null;
     blink = { nr: 0, until: 0 }; drop = { pin: null, at: 0 };
     changes = 0; drawn = placed = '';
-    keep = warned = warnPending = false; listeners = []; failed = new Set();
+    keep = warned = warnPending = hinted = false; input = ''; cursor = null; listeners = []; failed = new Set();
     lastCamera = { x: 0, y: 0, zoom: 1 }; lastScene = '';
   }
 
@@ -168,7 +172,9 @@ textarea { width: 100%; min-height: 64px; resize: vertical; font-size: 15px; bac
     setColor(start);
 
     $('.switch').title = 'Review mode (' + opts.key + ')';
-    $('.switch').onclick = () => setReviewing(!reviewing);
+    // How the switch was used decides the wording of the hint: a tap, a click, or a key (detail 0).
+    $('.switch').onpointerdown = (e) => { input = e.pointerType === 'mouse' ? 'mouse' : 'touch'; };
+    $('.switch').onclick = (e) => { setReviewing(!reviewing, e.detail === 0 ? 'key' : input); input = ''; };
     $('.dot').onclick = () => openOnly($('.swatches').hidden ? 'swatches' : null);
     $('.open').onclick = () => openOnly($('.list').hidden ? 'list' : null);
     $('.undo').onclick = undo;
@@ -191,6 +197,8 @@ textarea { width: 100%; min-height: 64px; resize: vertical; font-size: 15px; bac
     cancelAnimationFrame(raf);
     clearTimeout(toastTimer);
     clearTimeout(focusTimer);
+    clearTimeout(hintTimer);
+    if (cursor !== null) game.style.cursor = cursor;
     host.remove();
     host = root = ctx = game = null;
     reset();
@@ -306,10 +314,17 @@ textarea { width: 100%; min-height: 64px; resize: vertical; font-size: 15px; bac
   }
 
   // The bar stays in place, on and off. Only the switch changes.
-  function setReviewing(on) {
+  function setReviewing(on, via) {
+    if (on !== reviewing) {
+      // A crosshair over the game shows that a click places a pin. The game's own cursor comes back after.
+      if (on) { cursor = game.style.cursor; game.style.cursor = 'crosshair'; }
+      else { game.style.cursor = cursor; cursor = null; }
+    }
     reviewing = on;
     $('.switch').setAttribute('aria-checked', String(on));
-    if (!on) {
+    if (on) hint(via);
+    else {
+      hideHint();
       openOnly(null);
       closeSheet();
       // After a click or tap the game gets its keys back at once. Keyboard focus stays put.
@@ -317,6 +332,25 @@ textarea { width: 100%; min-height: 64px; resize: vertical; font-size: 15px; bac
       if (focused && !focused.matches(':focus-visible')) focused.blur();
     }
     render();
+  }
+
+  // The first time review mode goes on in a scene without pins, a short hint says what to do.
+  // It sits by the bar, lets taps through to the game, takes no focus and goes away by itself
+  // or when a pin is placed. Taps and touch get "Tap", a mouse or a key gets "Click".
+  function hint(via) {
+    if (hinted || pins.some((p) => (p.scene || '') === scene())) return;
+    hinted = true;
+    const tap = via ? via === 'touch' : touch();
+    $('.hint').textContent = (tap ? 'Tap' : 'Click') + ' the game to place a pin.';
+    $('.hint').hidden = false;
+    clearTimeout(hintTimer);
+    hintTimer = setTimeout(hideHint, 4000);
+    render();
+  }
+
+  function hideHint() {
+    clearTimeout(hintTimer);
+    if (root) $('.hint').hidden = true;
   }
 
   // getCamera returns the world position shown at the game canvas's top left corner, in the
@@ -562,22 +596,34 @@ textarea { width: 100%; min-height: 64px; resize: vertical; font-size: 15px; bac
   }
 
   // The clipboard API is often blocked (local files, embedded previews), so fall back to execCommand.
+  // "Copied" is only shown when the browser confirms it. Every other outcome, also a clipboard
+  // that never answers, gets a message that points to the other way out.
+  // Messages count the pins in the copied text, and an answer that arrives after destroy() is
+  // ignored, also when a new Playpin has started since.
   function copy() {
     const text = asText();
-    const done = () => showToast('Copied ' + plural(pins.length));
+    const count = pins.length;
+    const mine = root;
+    let settled = false;
+    const done = () => { settled = true; if (root === mine) showToast('Copied ' + plural(count)); };
+    const blocked = (why) => { settled = true; if (root === mine) showToast(why + ' Use ' + $('.export').textContent + ' instead.', false, 6000); };
     const byHand = () => {
-      if (!root) return;
+      if (root !== mine) return;
       const area = document.createElement('textarea');
       area.value = text;
+      area.readOnly = true;
       root.appendChild(area);
       area.select();
+      area.setSelectionRange(0, text.length);
       let ok = false;
-      try { ok = document.execCommand('copy'); } catch (e) { /* blocked */ }
+      try { ok = area.selectionEnd - area.selectionStart === text.length && document.execCommand('copy'); } catch (e) { /* blocked */ }
       area.remove();
-      if (ok) done(); else showToast('The browser blocked copying.');
+      if (ok) done(); else blocked('The browser blocked copying.');
     };
-    if (navigator.clipboard && window.isSecureContext) navigator.clipboard.writeText(text).then(done, byHand);
-    else byHand();
+    if (navigator.clipboard && window.isSecureContext) {
+      navigator.clipboard.writeText(text).then(done, byHand);
+      setTimeout(() => { if (!settled) blocked('Copying did not finish.'); }, 2000);
+    } else byHand();
   }
 
   // Phones get the share menu, where the file can also be saved. Computers download it.
@@ -588,8 +634,13 @@ textarea { width: 100%; min-height: 64px; resize: vertical; font-size: 15px; bac
   function exportList() {
     const slug = opts.id.replace(/[^a-z0-9]+/gi, '-').replace(/^-|-$/g, '') || 'pins';
     const file = new File([asText()], 'playpin-' + slug + '-' + stamp().slice(0, 10) + '.txt', { type: 'text/plain' });
+    const count = pins.length;
+    const mine = root;
     if (shares() && navigator.canShare({ files: [file] })) {
-      navigator.share({ files: [file] }).catch((e) => { if (e.name !== 'AbortError') download(file); });
+      // The share promise only resolves when the file was handed on, so that is confirmed.
+      navigator.share({ files: [file] }).then(
+        () => { if (root === mine) showToast('Shared ' + plural(count)); },
+        (e) => { if (e.name !== 'AbortError' && root === mine) download(file); });
     } else download(file);
   }
 
@@ -602,6 +653,8 @@ textarea { width: 100%; min-height: 64px; resize: vertical; font-size: 15px; bac
     a.click();
     a.remove();
     setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+    // A browser never confirms a download, so the message says what to do if nothing came.
+    showToast('Download requested. If no file appears, use Copy.', false, 6000);
   }
 
   // A text field of the game's own, where Ctrl+Z belongs to the field.
@@ -650,6 +703,7 @@ textarea { width: 100%; min-height: 64px; resize: vertical; font-size: 15px; bac
             text: ''
           };
           drop = { pin, at: performance.now() };
+          hideHint();
           openSheet(pin);
         }
         // Dragging anywhere in the game moves the new pin by the same distance,
@@ -680,7 +734,7 @@ textarea { width: 100%; min-height: 64px; resize: vertical; font-size: 15px; bac
           }
           else if (inside && e.key === 'Enter' && !e.shiftKey && path[0] === $('textarea')) $('.sheet').requestSubmit();
           else if ((e.ctrlKey || e.metaKey) && e.key === 'z' && reviewing && !sheetOpen() && !typing(path[0])) undo();
-          else if (!inside && e.key === opts.key) setReviewing(!reviewing);
+          else if (!inside && e.key === opts.key) setReviewing(!reviewing, 'key');
           else handled = false;
           if (handled) { e.preventDefault(); e.stopPropagation(); return; }
         }
@@ -704,6 +758,12 @@ textarea { width: 100%; min-height: 64px; resize: vertical; font-size: 15px; bac
     // Cards open below the bar when they fit there, so they don't cover the game.
     // Otherwise they open on the side with the most room.
     const b = bar.getBoundingClientRect();
+    const tip = $('.hint');
+    if (!tip.hidden) {
+      const above = b.top - tip.offsetHeight - 8 >= 8;
+      tip.style.left = clampX(left, tip.offsetWidth) + 'px';
+      tip.style.top = above ? b.top - tip.offsetHeight - 8 + 'px' : b.bottom + 8 + 'px';
+    }
     for (const card of [$('.swatches'), $('.list')]) {
       const room = innerHeight - b.bottom - 16;
       const downward = room >= card.offsetHeight || room > b.top;

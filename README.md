@@ -17,18 +17,18 @@ Playpin is a small review tool for web games. Turn on review mode, click anywher
 - Five pin colors; each pin keeps its own
 - Undo for the last 20 steps, also after a reload
 - Copy the list, download it as a text file, or share it from a phone
-- Mouse, touch and keyboard
+- Mouse and touch, with keyboard shortcuts
 - One JavaScript file, under 9 KB minified and gzipped, with no dependencies, no build step and no network requests
 
 ## Install
 
-Download [`playpin.min.js`](playpin.min.js) and add it to your page, or load it from a CDN:
+Download [`playpin.min.js`](playpin.min.js) and add it to your page. Once Playpin is published on npm, it can also be loaded from a CDN:
 
 ```html
 <script src="https://cdn.jsdelivr.net/npm/playpin@1/playpin.min.js"></script>
 ```
 
-It is also on npm: `npm install playpin`. `playpin.js` is the same code, readable.
+After the npm release: `npm install playpin`. `playpin.js` is the same code, readable.
 
 ## Usage
 
@@ -114,7 +114,20 @@ Content-Security-Policy: require-trusted-types-for 'script'; trusted-types playp
 - If the game canvas itself goes fullscreen, Playpin is hidden. Make the page or a container fullscreen instead.
 - Tabs with the same game share one list. If two tabs save in the very same moment, before either has seen the other's save, the last save wins. Use one tab per game.
 - On a screen too short for the note to fit above or below a pin, the note can cover it.
-- Tested in Chromium on desktop and in phone emulation. Firefox, Safari and real phones are still to be tested.
+- On phones, pins can trail the game by a frame while the page scrolls. Where a pin is saved is not affected.
+- In Brave on iPhone, Copy and Share do not work. Use Safari on iPhone.
+
+## Compatibility
+
+Tested by hand on real devices, with a pre-release version from before the last fixes:
+
+- iPhone: Safari
+- Android: Chrome and Brave
+- macOS, in one browser
+
+Tested automatically, with this version: Chromium, Firefox and WebKit (the engine behind Safari), on desktop and with phone-sized screens. The automated tests do not cover a real share menu or real phones.
+
+Not tested yet: tablets, and the screen readers VoiceOver and TalkBack.
 
 ## Development
 
@@ -123,11 +136,13 @@ pip install playwright && playwright install chromium
 python3 test/run.py
 ```
 
+The tests run in Chromium. To run them in Firefox or WebKit, install that browser with Playwright and set `PLAYPIN_BROWSER=firefox` or `PLAYPIN_BROWSER=webkit`. GitHub Actions runs all three.
+
 `npm run build` makes `playpin.min.js` from `playpin.js` with [esbuild](https://esbuild.github.io). The tests check that the two match, and that the minified file stays under 21 KB, and under 9 KB gzipped. `python3 media/record.py` records `media/demo.gif` from the demo again (needs ffmpeg).
 
 ## Feedback
 
-[Report a bug](https://github.com/BeaBits/playpin/issues/new?template=bug_report.md) or [suggest a feature](https://github.com/BeaBits/playpin/issues/new?template=feature_request.md). For new features, please open an issue before writing code. See [CONTRIBUTING.md](CONTRIBUTING.md), and [SECURITY.md](SECURITY.md) for security problems.
+[Report a bug](https://github.com/BeaBits/playpin/issues/new?template=bug_report.md). Playpin is finished and maintained: bugs are fixed, and new features are not planned. See [CONTRIBUTING.md](CONTRIBUTING.md), and [SECURITY.md](SECURITY.md) for security problems.
 
 ## Privacy
 

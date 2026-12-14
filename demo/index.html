@@ -31,9 +31,11 @@
   <h2>Add it to your game</h2>
 <pre>&lt;script src="playpin.js"&gt;&lt;/script&gt;
 &lt;script&gt;
+  const canvas =
+    document.querySelector('canvas');
   Playpin.init({
-    canvas: document.querySelector('canvas'),
-    getCamera: () =&gt; camera,   // { x, y } of the view
+    canvas,
+    getCamera: () =&gt; camera,
     getScene: () =&gt; 'meadow'
   });
 &lt;/script&gt;</pre>

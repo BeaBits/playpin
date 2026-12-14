@@ -6,6 +6,10 @@ on:
 
 jobs:
   test:
+    strategy:
+      fail-fast: false
+      matrix:
+        browser: [chromium, firefox, webkit]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -16,8 +20,16 @@ jobs:
         with:
           node-version: '22'
       - run: pip install playwright
-      - run: python -m playwright install --with-deps chromium
+      # The runner's package mirror sometimes answers with nothing, so the install gets three tries.
+      - name: Install ${{ matrix.browser }}
+        run: |
+          for try in 1 2 3; do
+            python -m playwright install --with-deps ${{ matrix.browser }} && exit 0
+            echo "Install failed (try $try), retrying in 20 s"; sleep 20
+          done
+          exit 1
       - run: npm install --no-save esbuild@0.28
       - run: python test/run.py
         env:
           ESBUILD: node_modules/.bin/esbuild
+          PLAYPIN_BROWSER: ${{ matrix.browser }}
